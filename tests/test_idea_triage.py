@@ -929,6 +929,93 @@ class TestIdeaAtlas(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v5_critic_audit_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / "v5_regress.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                boot = json.loads(urllib.request.urlopen(f"{url}/api/bootstrap").read().decode())
+                idea = boot["ideas"][0]
+                iid = idea["id"]
+
+                # 1. Add note & confirm PUT /api/ideas/{id} preserves notes_count
+                n_req = urllib.request.Request(
+                    f"{url}/api/ideas/{iid}/notes",
+                    data=json.dumps({"note_type": "decision", "content": "Ship v1 with SQLite."}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                json.loads(urllib.request.urlopen(n_req).read().decode())
+                put_req = urllib.request.Request(
+                    f"{url}/api/ideas/{iid}",
+                    data=json.dumps({"pinned": True, "local_path": str(base)}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                put_res = json.loads(urllib.request.urlopen(put_req).read().decode())["idea"]
+                self.assertEqual(put_res["notes_count"], 1)
+                self.assertEqual(put_res["local_path"], str(base))
+
+                # 2. Run workbench and verify lossless export -> import into fresh DB
+                wb_req = urllib.request.Request(
+                    f"{url}/api/workbench/run",
+                    data=json.dumps({"mode": "compare", "idea_ids": [iid], "provider": "offline"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                json.loads(urllib.request.urlopen(wb_req).read().decode())
+                exported = json.loads(urllib.request.urlopen(f"{url}/api/export.json").read().decode())
+
+                # 3. Missing static file returns real 404
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{url}/missing-asset.png")
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # 4. DELETE nonexistent idea returns 404
+                del_req = urllib.request.Request(f"{url}/api/ideas/99999", method="DELETE")
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(del_req)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # 5. Import into fresh empty DB restores local_path, notes, workbench_runs
+                db2 = base / "v5_restored.db"
+                init_db(db2, seed_demo=False)
+                srv2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db2, base))
+                p2 = srv2.server_address[1]
+                t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+                t2.start()
+                try:
+                    u2 = f"http://127.0.0.1:{p2}"
+                    imp_req = urllib.request.Request(
+                        f"{u2}/api/import",
+                        data=json.dumps(exported).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    imp_res = json.loads(urllib.request.urlopen(imp_req).read().decode())
+                    self.assertEqual(imp_res["runs_restored"], 1)
+                    restored_idea = next(x for x in imp_res["ideas"] if x["title"] == idea["title"])
+                    self.assertEqual(restored_idea["local_path"], str(base))
+                    self.assertEqual(restored_idea["notes_count"], 1)
+                    n_list = json.loads(urllib.request.urlopen(f"{u2}/api/ideas/{restored_idea['id']}/notes").read().decode())
+                    self.assertEqual(n_list["notes"][0]["content"], "Ship v1 with SQLite.")
+                finally:
+                    srv2.shutdown()
+                    srv2.server_close()
+                    t2.join(timeout=2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

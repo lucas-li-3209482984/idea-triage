@@ -73,6 +73,8 @@
     showScoreEdit: false,
     showBlueprintEdit: false,
     bpEditDraft: null,
+    lastFocusEl: null,
+    dumpDraft: "",
     createDraftSkills: new Set(),
     batchBanner: null,
     importBanner: null,
@@ -623,7 +625,7 @@
     const col = CAT_COLORS[i.category] || "var(--accent)";
     const first15 = i.roadmap?.first_15_min || "";
     return `
-      <article class="card idea-card ${i.pinned ? "pinned" : ""}" data-open-idea="${i.id}">
+      <article class="card idea-card ${i.pinned ? "pinned" : ""}" data-open-idea="${i.id}" tabindex="0" role="button" aria-label="Open roadmap for ${esc(i.title)}">
         <div class="row-between">
           <span class="badge" style="color:${col};background:var(--surface-2);border:1px solid ${col}44;" title="${esc(i.category)}">${esc(i.category)}</span>
           <div class="btn-row" style="gap:5px;">
@@ -663,7 +665,20 @@
   function renderExploreContent(list) {
     const host = document.getElementById("exploreContent");
     if (!list.length) {
-      host.innerHTML = `<div class="card" style="text-align:center;padding:40px;color:var(--muted);">No ideas match that filter.</div>`;
+      host.innerHTML = `<div class="card empty-state-card">
+        <div class="sub" style="margin-bottom:10px;">${state.ideas.length ? "No ideas match that filter." : "Your Idea Atlas is empty — start by dumping a note or creating an idea."}</div>
+        <div class="btn-row" style="justify-content:center;">
+          ${state.ideas.length ? `<button class="ghost-btn" id="emptyClearFiltersBtn" type="button">Clear Filters</button>` : ""}
+          <button class="primary-btn" id="emptyDumpBtn" type="button">+ Dump New Ideas</button>
+        </div>
+      </div>`;
+      const clr = document.getElementById("emptyClearFiltersBtn");
+      if (clr) clr.onclick = () => {
+        state.filterCat = "all"; state.filterStatus = "all"; state.filterSkill = ""; state.search = "";
+        renderExplore();
+      };
+      const ed = document.getElementById("emptyDumpBtn");
+      if (ed) ed.onclick = () => switchView("dump");
       return;
     }
 
@@ -1048,20 +1063,47 @@
 
   /* ==================== DEEP ROADMAP BLUEPRINT MODAL ==================== */
   function openRoadmapModal(ideaId) {
+    state.lastFocusEl = document.activeElement;
     state.activeIdeaId = ideaId;
     state.showRawInModal = false;
     state.showScoreEdit = false;
     state.showBlueprintEdit = false;
     state.bpEditDraft = null;
+    document.getElementById("bpReanalyzeBtn")?.classList.remove("hidden");
+    document.getElementById("bpCopySpecBtn")?.classList.remove("hidden");
     renderRoadmapModal();
     document.getElementById("roadmapModal").classList.remove("hidden");
+    document.getElementById("bpCloseBtn")?.focus();
   }
 
-  function closeRoadmapModal() {
-    document.getElementById("roadmapModal").classList.add("hidden");
+  function closeRoadmapModal(force = false) {
+    const modal = document.getElementById("roadmapModal");
+    if (!modal || modal.classList.contains("hidden")) return;
+    if (!force && state.showBlueprintEdit && state.bpEditDraft) {
+      if (!confirm("Discard unsaved blueprint changes?")) return;
+    }
+    // Flush any unsaved summary note edits before clearing activeIdeaId
+    const notesEl = document.getElementById("bpNotes");
+    if (notesEl && state.activeIdeaId) {
+      const idea = state.ideas.find((x) => x.id === state.activeIdeaId);
+      if (idea && notesEl.value !== (idea.user_notes || "")) {
+        const flushId = state.activeIdeaId;
+        const flushVal = notesEl.value;
+        idea.user_notes = flushVal;
+        api(`/api/ideas/${flushId}`, { method: "PUT", body: JSON.stringify({ user_notes: flushVal }) })
+          .then((res) => { replaceIdeaInState(res.idea); toast("Notes saved"); })
+          .catch(() => {});
+      }
+    }
+    modal.classList.add("hidden");
+    document.getElementById("bpReanalyzeBtn")?.classList.remove("hidden");
+    document.getElementById("bpCopySpecBtn")?.classList.remove("hidden");
     state.activeIdeaId = null;
     state.showBlueprintEdit = false;
     state.bpEditDraft = null;
+    if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+      try { state.lastFocusEl.focus(); } catch {}
+    }
   }
 
   function buildAgentSpecMarkdown(idea) {
@@ -1200,9 +1242,11 @@
         };
       });
 
+    state.lastFocusEl = document.activeElement;
     document.getElementById("bpTitle").textContent = "2-Minute Weekly Calm Review";
     document.getElementById("bpMetaBadges").innerHTML = `<span class="badge green">Weekly Reset</span><span class="badge">${state.ideas.length} total ideas</span>`;
     document.getElementById("bpReanalyzeBtn").classList.add("hidden");
+    document.getElementById("bpCopySpecBtn")?.classList.add("hidden");
     const body = document.getElementById("bpBody");
     body.innerHTML = `
       <div class="mb-16">
@@ -1759,9 +1803,10 @@
       ${mainVariantContent}
     `;
 
-    // Wire variant switcher & Action Card expand button
+    // Wire variant switcher & Action Card expand button (preserve unsaved Blueprint editor draft)
     body.querySelectorAll("[data-bpv]").forEach((btn) => {
       btn.onclick = () => {
+        if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
         localStorage.setItem("iat_bp_variant", btn.dataset.bpv);
         renderRoadmapModal();
       };
@@ -1769,6 +1814,7 @@
     const expAction = document.getElementById("expandFromActionBtn");
     if (expAction) {
       expAction.onclick = () => {
+        if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
         localStorage.setItem("iat_bp_variant", "deep");
         renderRoadmapModal();
       };
@@ -1859,13 +1905,49 @@
       };
     }
 
-    // Lazy-load timestamped note log for this idea
+    // Lazy-load timestamped note log for this idea without clobbering modal focus/drafts
     if (!state.ideaNotesCache[idea.id]) {
       api(`/api/ideas/${idea.id}/notes`)
         .then((res) => {
           state.ideaNotesCache[idea.id] = res.notes || [];
           idea.notes_count = state.ideaNotesCache[idea.id].length;
-          if (state.activeIdeaId === idea.id) renderRoadmapModal();
+          if (state.activeIdeaId === idea.id) {
+            const listEl = document.getElementById("ideaNoteLogList");
+            if (listEl) {
+              listEl.innerHTML = res.notes.length
+                ? res.notes.map((n) => `
+                  <div class="note-log-item">
+                    <div class="row-between" style="gap:8px;">
+                      <div class="btn-row" style="gap:6px;">
+                        <span class="badge note-type-${esc(n.note_type)}">${esc(n.note_type)}</span>
+                        <span class="sub mono-meta">${esc(n.created_at)}</span>
+                      </div>
+                      <button class="icon-btn note-del-btn" type="button" data-del-note="${n.id}" aria-label="Delete note" title="Delete note">✕</button>
+                    </div>
+                    <div class="note-log-text">${fmtInline(n.content)}</div>
+                  </div>
+                `).join("")
+                : `<div class="sub" style="padding:8px 2px;">No timestamped notes yet — add findings or open questions above as this idea evolves.</div>`;
+              listEl.querySelectorAll("[data-del-note]").forEach((btn) => {
+                btn.onclick = async () => {
+                  const nid = Number(btn.dataset.delNote);
+                  btn.disabled = true;
+                  try {
+                    await api(`/api/notes/${nid}`, { method: "DELETE" });
+                    const next = (state.ideaNotesCache[idea.id] || []).filter((x) => x.id !== nid);
+                    state.ideaNotesCache[idea.id] = next;
+                    idea.notes_count = next.length;
+                    renderRoadmapModal();
+                    if (state.view === "explore") renderExplore();
+                    toast("Note removed");
+                  } catch (err) {
+                    btn.disabled = false;
+                    toast(err.message || "Failed to delete note");
+                  }
+                };
+              });
+            }
+          }
         })
         .catch(() => {});
     }
@@ -1900,14 +1982,17 @@
     body.querySelectorAll("[data-del-note]").forEach((btn) => {
       btn.onclick = async () => {
         const nid = Number(btn.dataset.delNote);
+        btn.disabled = true;
         try {
           await api(`/api/notes/${nid}`, { method: "DELETE" });
           const next = (state.ideaNotesCache[idea.id] || []).filter((x) => x.id !== nid);
           state.ideaNotesCache[idea.id] = next;
           idea.notes_count = next.length;
           renderRoadmapModal();
+          if (state.view === "explore") renderExplore();
           toast("Note removed");
         } catch (err) {
+          btn.disabled = false;
           toast(err.message || "Failed to delete note");
         }
       };
@@ -1937,19 +2022,24 @@
       btn.onclick = () => openRoadmapModal(Number(btn.dataset.openRelated));
     });
 
-    // Wire modal controls
+    // Wire modal controls (sync Blueprint draft before any re-render so edits aren't lost!)
     document.getElementById("bpStatusSel").onchange = async (e) => {
+      const prevStatus = idea.status;
       const ok = await updateActiveIdea({ status: e.target.value });
       if (ok) toast(`Marked as ${STATUS_LABELS[e.target.value]}`);
+      else e.target.value = prevStatus;
     };
     document.getElementById("bpPinBtn").onclick = async () => {
+      if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
       await updateActiveIdea({ pinned: !idea.pinned });
     };
     document.getElementById("bpToggleRawBtn").onclick = () => {
+      if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
       state.showRawInModal = !state.showRawInModal;
       renderRoadmapModal();
     };
     document.getElementById("bpEditScoresBtn").onclick = () => {
+      if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
       state.showScoreEdit = !state.showScoreEdit;
       renderRoadmapModal();
     };
@@ -2127,17 +2217,22 @@
 
     document.getElementById("bpDeleteBtn").onclick = async () => {
       if (!confirm(`Delete "${idea.title}"?`)) return;
+      const delBtn = document.getElementById("bpDeleteBtn");
+      delBtn.disabled = true;
       try {
         await api(`/api/ideas/${idea.id}`, { method: "DELETE" });
-        closeRoadmapModal();
+        delete state.ideaNotesCache[idea.id];
+        state.wbSelectedIds.delete(idea.id);
+        closeRoadmapModal(true);
         await loadBootstrap();
         renderView();
         toast("Idea deleted");
       } catch (err) {
+        delBtn.disabled = false;
         toast(err.message || "Failed to delete idea");
       }
     };
-    document.getElementById("bpDoneCloseBtn").onclick = closeRoadmapModal;
+    document.getElementById("bpDoneCloseBtn").onclick = () => closeRoadmapModal();
   }
 
   function replaceIdeaInState(updated) {
@@ -2249,7 +2344,7 @@
           <button class="ghost-btn" id="loadSampleBtn">Load Example Messy Dump</button>
         </div>
 
-        <textarea class="textarea mb-12" id="dumpTextarea" placeholder="Example:&#10;- build a tiny bluetooth knob that switches straight to my notes tab&#10;- learn rust or embedded systems over summer&#10;- fix desk cable mess and clean pc fans">${esc(state.staged?.raw_text || "")}</textarea>
+        <textarea class="textarea mb-12" id="dumpTextarea" placeholder="Example:&#10;- build a tiny bluetooth knob that switches straight to my notes tab&#10;- learn rust or embedded systems over summer&#10;- fix desk cable mess and clean pc fans">${esc(state.dumpDraft || state.staged?.raw_text || "")}</textarea>
 
         <div class="row-between">
           <div class="row" style="flex-wrap:wrap;">
@@ -2261,7 +2356,7 @@
               <option value="offline">Offline Instant Analyzer (Zero API Cost)</option>
             </select>
           </div>
-          <button class="primary-btn green" id="runAnalyzeBtn">Organize &amp; Build Roadmaps →</button>
+          <button class="primary-btn green" id="runAnalyzeBtn" ${state.streaming ? "disabled" : ""}>${state.streaming ? "Analyzing batches…" : "Organize & Build Roadmaps →"}</button>
         </div>
       </div>
 
@@ -2269,12 +2364,17 @@
       <div id="stagingArea"></div>
     `;
 
+    document.getElementById("dumpTextarea").oninput = (e) => { state.dumpDraft = e.target.value; };
     document.getElementById("loadSampleBtn").onclick = () => {
-      document.getElementById("dumpTextarea").value =
+      const inp = document.getElementById("dumpTextarea");
+      if (inp.value.trim() && !confirm("Replace your current draft text with the example dump?")) return;
+      const sample =
         "- build a tiny chrome extension that pauses youtube automatically when i switch tabs\n" +
         "- make a physical rotary knob with esp32 to scrub video timelines and control spotify volume\n" +
         "- organize my downloads folder and back up old photos to an external drive\n" +
         "- learn linear algebra + computer graphics shaders to build a small 3d physics toy";
+      inp.value = sample;
+      state.dumpDraft = sample;
     };
 
     document.getElementById("runAnalyzeBtn").onclick = async () => {
@@ -3167,6 +3267,12 @@
 
   function renderWorkbench() {
     const el = document.getElementById("view-workbench");
+    // Prune any IDs that were deleted since selection
+    const validIdSet = new Set(state.ideas.map((i) => i.id));
+    for (const sid of Array.from(state.wbSelectedIds)) {
+      if (!validIdSet.has(sid)) state.wbSelectedIds.delete(sid);
+    }
+    const prevListScroll = el.querySelector(".wb-idea-list")?.scrollTop || 0;
     const q = state.wbFilter.trim().toLowerCase();
     const visibleIdeas = state.ideas.filter((i) =>
       !q || i.title.toLowerCase().includes(q) || i.category.toLowerCase().includes(q)
@@ -3404,6 +3510,8 @@
     `;
 
     // Wire selector controls
+    const wbListEl = el.querySelector(".wb-idea-list");
+    if (wbListEl && prevListScroll > 0) wbListEl.scrollTop = prevListScroll;
     document.getElementById("wbFilterInput").oninput = (e) => {
       state.wbFilter = e.target.value;
       renderWorkbench();
@@ -3515,6 +3623,8 @@
     el.querySelectorAll("[data-wb-del]").forEach((btn) => {
       btn.onclick = async () => {
         const rid = Number(btn.dataset.wbDel);
+        if (!confirm("Delete this saved evaluation from history?")) return;
+        btn.disabled = true;
         try {
           await api(`/api/workbench/runs/${rid}`, { method: "DELETE" });
           state.workbenchRuns = state.workbenchRuns.filter((r) => r.id !== rid);
@@ -3523,6 +3633,7 @@
           renderWorkbench();
           toast("Saved evaluation deleted");
         } catch (err) {
+          btn.disabled = false;
           toast(err.message || "Delete failed");
         }
       };
@@ -3584,10 +3695,12 @@
           e.preventDefault();
           cmdActiveIndex = Math.min(cmdActiveIndex + 1, Math.max(0, cmdFilteredItems.length - 1));
           renderCmdPaletteList();
+          document.querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
         } else if (e.key === "ArrowUp") {
           e.preventDefault();
           cmdActiveIndex = Math.max(cmdActiveIndex - 1, 0);
           renderCmdPaletteList();
+          document.querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
         } else if (e.key === "Enter" && cmdFilteredItems[cmdActiveIndex]) {
           e.preventDefault();
           const picked = cmdFilteredItems[cmdActiveIndex];
@@ -3605,14 +3718,32 @@
         return;
       }
       if (e.key === "Escape") {
-        closeCmdPalette();
-        closeRoadmapModal();
-        closeCreateIdeaModal();
-        closeMobileSidebar();
+        // Close ONLY the topmost open overlay
+        const cmdOpen = !document.getElementById("cmdPaletteModal")?.classList.contains("hidden");
+        const createOpen = !document.getElementById("createIdeaModal")?.classList.contains("hidden");
+        const bpOpen = !document.getElementById("roadmapModal")?.classList.contains("hidden");
+        const sbOpen = document.getElementById("sidebar")?.classList.contains("open");
+        if (cmdOpen) closeCmdPalette();
+        else if (createOpen) closeCreateIdeaModal();
+        else if (bpOpen) closeRoadmapModal();
+        else if (sbOpen) closeMobileSidebar();
       }
-      if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+      const tag = document.activeElement?.tagName;
+      const anyModalOpen = !document.getElementById("cmdPaletteModal")?.classList.contains("hidden")
+        || !document.getElementById("roadmapModal")?.classList.contains("hidden")
+        || !document.getElementById("createIdeaModal")?.classList.contains("hidden");
+      if (e.key === "/" && !anyModalOpen && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
         const s = document.getElementById("searchInput");
         if (s) { e.preventDefault(); s.focus(); }
+      }
+    });
+    // Keyboard Enter/Space activation for .idea-card tiles
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const card = e.target?.closest?.(".idea-card[data-open-idea]");
+      if (card && e.target === card) {
+        e.preventDefault();
+        openRoadmapModal(Number(card.dataset.openIdea));
       }
     });
   }

@@ -521,7 +521,10 @@ def analyze_with_openai(
     except Exception as e:
         raise RuntimeError(_sanitize_error(f"OpenAI request failed: {e}", [api_key])) from None
 
-    content = data["choices"][0]["message"]["content"]
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenAI returned no choices.")
+    content = choices[0]["message"]["content"]
     parsed = _extract_json_object(content)
     items = parsed.get("ideas") if isinstance(parsed, dict) else parsed
     if not isinstance(items, list) or not items:
@@ -1439,7 +1442,10 @@ def run_workbench_llm(
             raise RuntimeError(_sanitize_error(f"OpenAI HTTP {e.code}: {e.read().decode('utf-8', errors='ignore')}", [api_key])) from None
         except Exception as e:
             raise RuntimeError(_sanitize_error(f"OpenAI request failed: {e}", [api_key])) from None
-        content = data["choices"][0]["message"]["content"]
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("OpenAI returned no choices.")
+        content = choices[0]["message"]["content"]
     elif provider == "gemini":
         m = model or DEFAULT_GEMINI_MODEL
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}"

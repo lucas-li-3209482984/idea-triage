@@ -188,15 +188,20 @@ def insert_idea(
     source: str | None = None,
     status: str = "inbox",
     pinned: int = 0,
+    local_path: str | None = None,
+    created_at: str | None = None,
+    updated_at: str | None = None,
 ) -> int:
+    lp = str(local_path if local_path is not None else (idea.get("local_path") or "")).strip()[:400]
     cur = conn.execute(
         """
         INSERT INTO ideas (
             dump_id, title, original_text, summary, category, item_type,
             difficulty_score, entry_level, est_time, difficulty_rationale,
             usefulness_score, industry_relevancy_score, relevancy_verdict, relevancy_rationale,
-            skills_json, roadmap_json, status, pinned, analysis_source, user_notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            skills_json, roadmap_json, status, pinned, analysis_source, user_notes, local_path,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))
         """,
         (
             dump_id,
@@ -219,6 +224,9 @@ def insert_idea(
             pinned,
             source or idea.get("analysis_source", "offline"),
             idea.get("user_notes", ""),
+            lp,
+            created_at or None,
+            updated_at or None,
         ),
     )
     return int(cur.lastrowid)
@@ -321,7 +329,11 @@ def add_idea_note(
 
 
 def delete_idea_note(conn: sqlite3.Connection, note_id: int) -> int:
+    row = conn.execute("SELECT idea_id FROM idea_notes WHERE id = ?", (int(note_id),)).fetchone()
+    if not row:
+        return 0
     cur = conn.execute("DELETE FROM idea_notes WHERE id = ?", (int(note_id),))
+    conn.execute("UPDATE ideas SET updated_at = datetime('now') WHERE id = ?", (int(row["idea_id"]),))
     return int(cur.rowcount or 0)
 
 
@@ -376,11 +388,14 @@ def serialize_workbench_run(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def list_workbench_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM workbench_runs ORDER BY id DESC LIMIT ?",
-        (max(1, min(100, int(limit))),),
-    ).fetchall()
+def list_workbench_runs(conn: sqlite3.Connection, limit: int | None = 20) -> list[dict[str, Any]]:
+    if limit is None:
+        rows = conn.execute("SELECT * FROM workbench_runs ORDER BY id DESC").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM workbench_runs ORDER BY id DESC LIMIT ?",
+            (max(1, min(200, int(limit))),),
+        ).fetchall()
     return [serialize_workbench_run(r) for r in rows]
 
 

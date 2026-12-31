@@ -431,6 +431,10 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                 rel = "index.html"
             target = (STATIC_DIR / rel).resolve()
             if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                # Return real 404 for missing static assets with extensions so SW never caches HTML as 200
+                if Path(rel).suffix:
+                    self._send_json({"error": "Asset not found"}, 404)
+                    return
                 target = (STATIC_DIR / "index.html").resolve()
                 if not target.is_file():
                     self._send_json({"error": "Not found"}, 404)
@@ -474,7 +478,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     if not p.exists() or not p.is_dir():
                         self._send_json({"linked": True, "path": lp, "exists": False, "message": "Folder not found on disk"})
                         return
-                    entries = [e for e in p.iterdir() if not e.name.startswith(".")]
+                    try:
+                        entries = [e for e in p.iterdir() if not e.name.startswith(".")]
+                    except OSError as exc:
+                        self._send_json({"linked": True, "path": str(p), "exists": False, "message": f"Cannot read folder: {exc}"})
+                        return
                     file_count = sum(1 for e in entries if e.is_file())
                     dir_count = sum(1 for e in entries if e.is_dir())
                     has_readme = any(e.name.lower().startswith("readme") for e in entries)
@@ -580,7 +588,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     if path == "/api/export.json":
                         rows = conn.execute("SELECT * FROM ideas ORDER BY id ASC").fetchall()
                         ideas = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
-                        runs = list_workbench_runs(conn, limit=50)
+                        runs = list_workbench_runs(conn, limit=None)
                         # Explicitly exclude any API keys from backups!
                         payload = {
                             "app": "idea-triage",
@@ -844,13 +852,60 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                                 source=norm["analysis_source"],
                                 status=status,
                                 pinned=pinned,
+                                local_path=str(item.get("local_path") or ""),
+                                created_at=str(item.get("created_at") or "") or None,
+                                updated_at=str(item.get("updated_at") or "") or None,
                             )
+                            # Restore attached timestamped notes in chronological order
+                            raw_notes = item.get("notes") or []
+                            if isinstance(raw_notes, list):
+                                for n in reversed(raw_notes):
+                                    if isinstance(n, dict) and str(n.get("content", "")).strip():
+                                        nt = str(n.get("note_type") or "note").strip().lower()
+                                        if nt not in VALID_NOTE_TYPES:
+                                            nt = "note"
+                                        conn.execute(
+                                            "INSERT INTO idea_notes (idea_id, note_type, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))",
+                                            (iid, nt, str(n["content"]).strip()[:4000], str(n.get("created_at") or "") or None),
+                                        )
                             existing_titles.add(title_key)
                             row = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
-                            imported.append(serialize_idea(row))
+                            imported.append(serialize_idea(row, notes_count=len(get_notes_for_idea(conn, iid))))
+                        # Restore workbench runs if present (skip duplicates by created_at + mode + headline)
+                        restored_runs = 0
+                        raw_runs = body.get("workbench_runs") or []
+                        if isinstance(raw_runs, list):
+                            existing_run_keys = {
+                                (r["created_at"], r["mode"], str(r["prompt"] or ""))
+                                for r in conn.execute("SELECT created_at, mode, prompt FROM workbench_runs").fetchall()
+                            }
+                            for rr in reversed(raw_runs):
+                                if not isinstance(rr, dict) or not isinstance(rr.get("result"), dict):
+                                    continue
+                                rkey = (str(rr.get("created_at") or ""), str(rr.get("mode") or "compare"), str(rr.get("prompt") or ""))
+                                if rkey in existing_run_keys:
+                                    continue
+                                conn.execute(
+                                    """
+                                    INSERT INTO workbench_runs (mode, prompt, extra_notes, idea_ids_json, provider, model, result_json, created_at)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+                                    """,
+                                    (
+                                        rkey[1] if rkey[1] in VALID_WORKBENCH_MODES else "compare",
+                                        rkey[2][:2000],
+                                        str(rr.get("extra_notes") or "")[:6000],
+                                        json.dumps(rr.get("idea_ids") or []),
+                                        str(rr.get("provider") or "offline"),
+                                        str(rr.get("model") or ""),
+                                        json.dumps(rr["result"], ensure_ascii=False),
+                                        rkey[0] or None,
+                                    ),
+                                )
+                                existing_run_keys.add(rkey)
+                                restored_runs += 1
                         conn.execute("UPDATE dumps SET ideas_count = ? WHERE id = ?", (len(imported), dump_id))
                         _record_audit(conn, "import_backup", "json_import", "", len(imported), 0, status="ok")
-                    self._send_json({"imported": len(imported), "skipped": skipped, "ideas": imported})
+                    self._send_json({"imported": len(imported), "skipped": skipped, "runs_restored": restored_runs, "ideas": imported})
                     return
 
                 if path.startswith("/api/ideas/") and path.endswith("/notes"):
@@ -1071,7 +1126,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         )
                         _record_audit(conn, "reanalyze_one", used_provider, used_model, 1, ms, status="ok")
                         updated_row = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
-                        updated_serialized = serialize_idea(updated_row)
+                        n_cnt = len(get_notes_for_idea(conn, iid))
+                        updated_serialized = serialize_idea(updated_row, notes_count=n_cnt)
 
                     self._send_json(
                         {
@@ -1086,10 +1142,13 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     cfg = load_api_config(base_dir)
                     with get_conn(db_path) as conn:
                         settings = _get_settings(conn, base_dir)
+                        total_offline = conn.execute(
+                            "SELECT COUNT(*) FROM ideas WHERE analysis_source = 'offline'"
+                        ).fetchone()[0]
                         rows = conn.execute(
                             "SELECT * FROM ideas WHERE analysis_source = 'offline' ORDER BY id ASC LIMIT 8"
                         ).fetchall()
-                        targets = [serialize_idea(r) for r in rows]
+                        targets = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
 
                     req_provider = str(body.get("provider", settings["preferred_provider"]))
                     if req_provider == "openai" and not cfg["openai_key"]:
@@ -1138,7 +1197,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                             errors.append(f"#{ex['id']} ({ex['title']}): {e}")
                             with get_conn(db_path) as conn:
                                 _record_audit(conn, "batch_enrich", req_provider, "", 0, 0, status="error", error_msg=str(e))
-                    self._send_json({"enriched": enriched_cnt, "errors": errors})
+                    remaining = max(0, int(total_offline) - enriched_cnt)
+                    self._send_json({"enriched": enriched_cnt, "remaining_offline": remaining, "errors": errors})
                     return
 
                 if path == "/api/settings/test-key":
@@ -1287,7 +1347,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                             ),
                         )
                         updated = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
-                        self._send_json({"idea": serialize_idea(updated)})
+                        n_cnt = len(get_notes_for_idea(conn, iid))
+                        self._send_json({"idea": serialize_idea(updated, notes_count=n_cnt)})
                         return
 
                 self._send_json({"error": "Endpoint not found"}, 404)
@@ -1327,8 +1388,9 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         return
                     iid = _parse_idea_id(parts[2])
                     with get_conn(db_path) as conn:
-                        conn.execute("DELETE FROM ideas WHERE id = ?", (iid,))
-                    self._send_json({"deleted": True})
+                        cur = conn.execute("DELETE FROM ideas WHERE id = ?", (iid,))
+                        deleted = bool(cur.rowcount and cur.rowcount > 0)
+                    self._send_json({"deleted": deleted}, 200 if deleted else 404)
                     return
                 self._send_json({"error": "Endpoint not found"}, 404)
             except BadRequestError as exc:

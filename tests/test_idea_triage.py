@@ -1016,6 +1016,99 @@ class TestIdeaAtlas(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v6_inline_note_editing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / "v6_notes.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                boot = json.loads(urllib.request.urlopen(f"{url}/api/bootstrap").read().decode())
+                iid = boot["ideas"][0]["id"]
+
+                # Set parent updated_at to an older timestamp so we can prove PUT /api/notes/<id> bumps it
+                with get_conn(db) as conn:
+                    conn.execute("UPDATE ideas SET updated_at = '2020-01-01 00:00:00' WHERE id = ?", (iid,))
+
+                # Create note
+                add_req = urllib.request.Request(
+                    f"{url}/api/ideas/{iid}/notes",
+                    data=json.dumps({"note_type": "note", "content": "Initial draft note"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                added = json.loads(urllib.request.urlopen(add_req).read().decode())
+                nid = added["note"]["id"]
+
+                # Reset updated_at again right before PUT so we strictly test the edit bump
+                with get_conn(db) as conn:
+                    conn.execute("UPDATE ideas SET updated_at = '2020-01-01 00:00:00' WHERE id = ?", (iid,))
+
+                # 1. Valid edit updates content + note_type and bumps parent ideas.updated_at
+                edit_req = urllib.request.Request(
+                    f"{url}/api/notes/{nid}",
+                    data=json.dumps({"note_type": "decision", "content": "Updated note\nLine two"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                edited = json.loads(urllib.request.urlopen(edit_req).read().decode())
+                self.assertEqual(edited["note"]["id"], nid)
+                self.assertEqual(edited["note"]["note_type"], "decision")
+                self.assertEqual(edited["note"]["content"], "Updated note\nLine two")
+                self.assertEqual(edited["notes_count"], 1)
+                self.assertEqual(edited["notes"][0]["content"], "Updated note\nLine two")
+
+                with get_conn(db) as conn:
+                    parent_updated = conn.execute("SELECT updated_at FROM ideas WHERE id = ?", (iid,)).fetchone()["updated_at"]
+                self.assertNotEqual(parent_updated, "2020-01-01 00:00:00")
+
+                # 2. Invalid note_type falls back safely to 'note'
+                edit_type_req = urllib.request.Request(
+                    f"{url}/api/notes/{nid}",
+                    data=json.dumps({"note_type": "bogus_type", "content": "Still valid"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                edited2 = json.loads(urllib.request.urlopen(edit_type_req).read().decode())
+                self.assertEqual(edited2["note"]["note_type"], "note")
+                self.assertEqual(edited2["note"]["content"], "Still valid")
+
+                # 3. Empty content & bad ID return clean 400
+                for bad_url, payload in [
+                    (f"{url}/api/notes/{nid}", {"content": "   ", "note_type": "note"}),
+                    (f"{url}/api/notes/not-an-id", {"content": "hello", "note_type": "note"}),
+                ]:
+                    bad_req = urllib.request.Request(
+                        bad_url,
+                        data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_req)
+                    self.assertEqual(ctx.exception.code, 400)
+                    ctx.exception.close()
+
+                # 4. Nonexistent note returns 404
+                miss_req = urllib.request.Request(
+                    f"{url}/api/notes/999999",
+                    data=json.dumps({"content": "missing", "note_type": "note"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(miss_req)
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

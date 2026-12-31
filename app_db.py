@@ -328,6 +328,38 @@ def add_idea_note(
     return dict(row)
 
 
+def update_idea_note(
+    conn: sqlite3.Connection,
+    note_id: int,
+    content: str,
+    note_type: str | None = None,
+) -> dict[str, Any] | None:
+    existing = conn.execute(
+        "SELECT id, idea_id, note_type, content, created_at FROM idea_notes WHERE id = ?",
+        (int(note_id),),
+    ).fetchone()
+    if not existing:
+        return None
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("Note content cannot be empty.")
+    if note_type is None or not str(note_type).strip():
+        nt = str(existing["note_type"])
+    else:
+        cand = str(note_type).strip().lower()
+        nt = cand if cand in VALID_NOTE_TYPES else "note"
+    conn.execute(
+        "UPDATE idea_notes SET note_type = ?, content = ? WHERE id = ?",
+        (nt, text[:4000], int(note_id)),
+    )
+    conn.execute("UPDATE ideas SET updated_at = datetime('now') WHERE id = ?", (int(existing["idea_id"]),))
+    row = conn.execute(
+        "SELECT id, idea_id, note_type, content, created_at FROM idea_notes WHERE id = ?",
+        (int(note_id),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def delete_idea_note(conn: sqlite3.Connection, note_id: int) -> int:
     row = conn.execute("SELECT idea_id FROM idea_notes WHERE id = ?", (int(note_id),)).fetchone()
     if not row:

@@ -78,6 +78,9 @@
     createDraftSkills: new Set(),
     batchBanner: null,
     importBanner: null,
+    editingNoteId: null,
+    openaiStatusBanner: null,
+    geminiStatusBanner: null,
   };
 
   function esc(str) {
@@ -116,12 +119,30 @@
     return Number(idea.difficulty_score || 10) <= 5 && valueY >= 5.5;
   }
 
-  function toast(msg) {
+  function toast(msg, opts = {}) {
     const el = document.getElementById("toast");
-    el.textContent = msg;
+    if (!el) return;
+    const { actionLabel = "", onAction = null, duration = 3200 } = opts || {};
+    el.innerHTML = "";
+    const msgSpan = document.createElement("span");
+    msgSpan.className = "toast-msg";
+    msgSpan.textContent = String(msg ?? "");
+    el.appendChild(msgSpan);
+    if (actionLabel && typeof onAction === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action-btn";
+      btn.textContent = actionLabel;
+      btn.onclick = async () => {
+        clearTimeout(toast._t);
+        el.classList.add("hidden");
+        await onAction();
+      };
+      el.appendChild(btn);
+    }
     el.classList.remove("hidden");
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+    toast._t = setTimeout(() => el.classList.add("hidden"), duration);
   }
 
   async function api(url, opts = {}) {
@@ -1069,6 +1090,7 @@
     state.showScoreEdit = false;
     state.showBlueprintEdit = false;
     state.bpEditDraft = null;
+    state.editingNoteId = null;
     document.getElementById("bpReanalyzeBtn")?.classList.remove("hidden");
     document.getElementById("bpCopySpecBtn")?.classList.remove("hidden");
     renderRoadmapModal();
@@ -1101,6 +1123,7 @@
     state.activeIdeaId = null;
     state.showBlueprintEdit = false;
     state.bpEditDraft = null;
+    state.editingNoteId = null;
     if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
       try { state.lastFocusEl.focus(); } catch {}
     }
@@ -1199,10 +1222,26 @@
     const elTime = body.querySelector("#edBpTime");
     const elF15 = body.querySelector("#edBpFirst15");
     const elLp = body.querySelector("#edBpLocalPath");
+    const elStack = body.querySelector("#edBpStack");
+    const elPitfalls = body.querySelector("#edBpPitfalls");
+    const elDod = body.querySelector("#edBpDod");
     if (elSum) d.summary = elSum.value;
     if (elTime) d.est_time = elTime.value;
     if (elF15) d.first_15_min = elF15.value;
     if (elLp) d.local_path = elLp.value;
+    if (elStack) {
+      d.recommended_stack = elStack.value
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (elPitfalls) {
+      d.pitfalls = elPitfalls.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (elDod) d.definition_of_done = elDod.value;
     body.querySelectorAll("[data-ed-step-p][data-ed-step-s]").forEach((inp) => {
       const pi = Number(inp.dataset.edStepP);
       const si = Number(inp.dataset.edStepS);
@@ -1405,6 +1444,22 @@
               <input class="input" id="edBpLocalPath" value="${esc(d.local_path || "")}" placeholder="e.g. C:\\path\\to\\your-project" />
             </div>
           </div>
+        </div>
+
+        <div class="grid-2 mb-12">
+          <div>
+            <label class="sub">Recommended Stack / Tools (comma or newline separated)</label>
+            <textarea class="textarea" id="edBpStack" style="min-height:66px;" placeholder="Python, SQLite, FastAPI">${esc((d.recommended_stack || []).join(", "))}</textarea>
+          </div>
+          <div>
+            <label class="sub">Common Pitfalls (one per line)</label>
+            <textarea class="textarea" id="edBpPitfalls" style="min-height:66px;" placeholder="Scope creep before Phase 1&#10;Skipping error handling">${esc((d.pitfalls || []).join("\n"))}</textarea>
+          </div>
+        </div>
+
+        <div class="mb-12">
+          <label class="sub">Definition of Done (Stop-Line)</label>
+          <textarea class="textarea" id="edBpDod" style="min-height:54px;" placeholder="Clear stop-line for when v1 is complete…">${esc(d.definition_of_done || "")}</textarea>
         </div>
 
         <div class="mb-12">
@@ -1661,7 +1716,7 @@
 
         <div class="notes-log-box">
           <div class="row-between mb-8">
-            <strong style="font-size:13.5px;">Research &amp; Progress Note Log <span class="badge">${noteCountDisplay}</span></strong>
+            <strong style="font-size:13.5px;">Research &amp; Progress Note Log <span class="badge" id="ideaNoteCountBadge">${noteCountDisplay}</span></strong>
             <span class="sub">Every entry here is read by the LLM on Re-Analyze &amp; Compare Lab</span>
           </div>
           <div class="note-compose-row">
@@ -1672,25 +1727,12 @@
               <option value="question">Question</option>
               <option value="update">Update</option>
             </select>
-            <input class="input" id="newNoteInput" placeholder="Append a research finding, link, blocker, or decision…" />
+            <textarea class="textarea note-compose-input" id="newNoteInput" rows="2" placeholder="Append a research finding, link, blocker, or decision… (Ctrl+Enter to add)"></textarea>
             <button class="primary-btn" id="addIdeaNoteBtn" type="button">Add Note</button>
           </div>
           <div class="note-log-list" id="ideaNoteLogList">
             ${cachedNotes
-              ? (cachedNotes.length
-                ? cachedNotes.map((n) => `
-                  <div class="note-log-item">
-                    <div class="row-between" style="gap:8px;">
-                      <div class="btn-row" style="gap:6px;">
-                        <span class="badge note-type-${esc(n.note_type)}">${esc(n.note_type)}</span>
-                        <span class="sub mono-meta">${esc(n.created_at)}</span>
-                      </div>
-                      <button class="icon-btn note-del-btn" type="button" data-del-note="${n.id}" aria-label="Delete note" title="Delete note">✕</button>
-                    </div>
-                    <div class="note-log-text">${fmtInline(n.content)}</div>
-                  </div>
-                `).join("")
-                : `<div class="sub" style="padding:8px 2px;">No timestamped notes yet — add findings or open questions above as this idea evolves.</div>`)
+              ? renderNoteLogItemsHtml(cachedNotes)
               : `<div class="sub" style="padding:8px 2px;">Loading notes…</div>`}
           </div>
         </div>
@@ -1906,47 +1948,17 @@
     }
 
     // Lazy-load timestamped note log for this idea without clobbering modal focus/drafts
+    const noteListEl = document.getElementById("ideaNoteLogList");
+    if (noteListEl && state.ideaNotesCache[idea.id]) {
+      bindNoteLogHandlers(noteListEl, idea);
+    }
     if (!state.ideaNotesCache[idea.id]) {
       api(`/api/ideas/${idea.id}/notes`)
         .then((res) => {
           state.ideaNotesCache[idea.id] = res.notes || [];
           idea.notes_count = state.ideaNotesCache[idea.id].length;
           if (state.activeIdeaId === idea.id) {
-            const listEl = document.getElementById("ideaNoteLogList");
-            if (listEl) {
-              listEl.innerHTML = res.notes.length
-                ? res.notes.map((n) => `
-                  <div class="note-log-item">
-                    <div class="row-between" style="gap:8px;">
-                      <div class="btn-row" style="gap:6px;">
-                        <span class="badge note-type-${esc(n.note_type)}">${esc(n.note_type)}</span>
-                        <span class="sub mono-meta">${esc(n.created_at)}</span>
-                      </div>
-                      <button class="icon-btn note-del-btn" type="button" data-del-note="${n.id}" aria-label="Delete note" title="Delete note">✕</button>
-                    </div>
-                    <div class="note-log-text">${fmtInline(n.content)}</div>
-                  </div>
-                `).join("")
-                : `<div class="sub" style="padding:8px 2px;">No timestamped notes yet — add findings or open questions above as this idea evolves.</div>`;
-              listEl.querySelectorAll("[data-del-note]").forEach((btn) => {
-                btn.onclick = async () => {
-                  const nid = Number(btn.dataset.delNote);
-                  btn.disabled = true;
-                  try {
-                    await api(`/api/notes/${nid}`, { method: "DELETE" });
-                    const next = (state.ideaNotesCache[idea.id] || []).filter((x) => x.id !== nid);
-                    state.ideaNotesCache[idea.id] = next;
-                    idea.notes_count = next.length;
-                    renderRoadmapModal();
-                    if (state.view === "explore") renderExplore();
-                    toast("Note removed");
-                  } catch (err) {
-                    btn.disabled = false;
-                    toast(err.message || "Failed to delete note");
-                  }
-                };
-              });
-            }
+            refreshNoteLogDom(idea);
           }
         })
         .catch(() => {});
@@ -1967,36 +1979,24 @@
           });
           state.ideaNotesCache[idea.id] = res.notes || [];
           idea.notes_count = state.ideaNotesCache[idea.id].length;
-          renderRoadmapModal();
+          newNoteInput.value = "";
+          refreshNoteLogDom(idea);
           if (state.view === "explore") renderExplore();
           toast("Note added");
         } catch (err) {
-          addNoteBtn.disabled = false;
           toast(err.message || "Failed to add note");
+        } finally {
+          addNoteBtn.disabled = false;
         }
       };
       addNoteBtn.onclick = submitNote;
-      newNoteInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); submitNote(); } };
-    }
-
-    body.querySelectorAll("[data-del-note]").forEach((btn) => {
-      btn.onclick = async () => {
-        const nid = Number(btn.dataset.delNote);
-        btn.disabled = true;
-        try {
-          await api(`/api/notes/${nid}`, { method: "DELETE" });
-          const next = (state.ideaNotesCache[idea.id] || []).filter((x) => x.id !== nid);
-          state.ideaNotesCache[idea.id] = next;
-          idea.notes_count = next.length;
-          renderRoadmapModal();
-          if (state.view === "explore") renderExplore();
-          toast("Note removed");
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message || "Failed to delete note");
+      newNoteInput.onkeydown = (e) => {
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          submitNote();
         }
       };
-    });
+    }
 
     const sendLabBtn = document.getElementById("bpSendToLabBtn");
     if (sendLabBtn) {
@@ -2160,7 +2160,7 @@
               similar_projects: d.similar_projects,
               learning_resources: d.learning_resources,
               pitfalls: d.pitfalls,
-              definition_of_done: d.definition_of_done,
+              definition_of_done: (d.definition_of_done || "").trim(),
             },
           });
           if (ok) {
@@ -2233,6 +2233,169 @@
       }
     };
     document.getElementById("bpDoneCloseBtn").onclick = () => closeRoadmapModal();
+  }
+
+  function renderNoteLogItemsHtml(notes) {
+    if (!notes || !notes.length) {
+      return `<div class="sub" style="padding:8px 2px;">No timestamped notes yet — add findings or open questions above as this idea evolves.</div>`;
+    }
+    const noteTypes = ["note", "research", "decision", "question", "update"];
+    return notes.map((n) => {
+      if (state.editingNoteId === n.id) {
+        return `
+          <div class="note-log-item" data-note-item="${n.id}">
+            <div class="stack" style="gap:8px;">
+              <div class="row-between" style="gap:8px;">
+                <select class="select" data-edit-note-type="${n.id}" style="width:130px;flex-shrink:0;" aria-label="Edit note type">
+                  ${noteTypes.map((t) => `<option value="${t}" ${n.note_type === t ? "selected" : ""}>${t.charAt(0).toUpperCase() + t.slice(1)}</option>`).join("")}
+                </select>
+                <span class="sub mono-meta">${esc(n.created_at)}</span>
+              </div>
+              <textarea class="textarea note-edit-input" rows="3" data-edit-note-text="${n.id}" placeholder="Update note… (Ctrl+Enter to save, Esc to cancel)">${esc(n.content)}</textarea>
+              <div class="btn-row" style="justify-content:flex-end;gap:6px;">
+                <button class="ghost-btn note-edit-btn" type="button" data-cancel-note="${n.id}">Cancel</button>
+                <button class="primary-btn note-edit-btn" type="button" data-save-note="${n.id}">Save</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="note-log-item" data-note-item="${n.id}">
+          <div class="row-between" style="gap:8px;">
+            <div class="btn-row" style="gap:6px;">
+              <span class="badge note-type-${esc(n.note_type)}">${esc(n.note_type)}</span>
+              <span class="sub mono-meta">${esc(n.created_at)}</span>
+            </div>
+            <div class="btn-row" style="gap:5px;">
+              <button class="chip-btn note-edit-btn" type="button" data-edit-note="${n.id}" aria-label="Edit note" title="Edit note">Edit</button>
+              <button class="icon-btn note-del-btn" type="button" data-del-note="${n.id}" aria-label="Delete note" title="Delete note">✕</button>
+            </div>
+          </div>
+          <div class="note-log-text">${fmtInline(n.content)}</div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function refreshNoteLogDom(idea) {
+    const listEl = document.getElementById("ideaNoteLogList");
+    const countEl = document.getElementById("ideaNoteCountBadge");
+    const notes = state.ideaNotesCache[idea.id] || [];
+    if (countEl) countEl.textContent = notes.length;
+    if (!listEl) return;
+    listEl.innerHTML = renderNoteLogItemsHtml(notes);
+    bindNoteLogHandlers(listEl, idea);
+  }
+
+  function bindNoteLogHandlers(container, idea) {
+    const ideaId = idea.id;
+
+    container.querySelectorAll("[data-edit-note]").forEach((btn) => {
+      btn.onclick = () => {
+        const nid = Number(btn.dataset.editNote);
+        state.editingNoteId = nid;
+        refreshNoteLogDom(idea);
+        const ta = container.querySelector(`[data-edit-note-text="${nid}"]`);
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      };
+    });
+
+    container.querySelectorAll("[data-cancel-note]").forEach((btn) => {
+      btn.onclick = () => {
+        state.editingNoteId = null;
+        refreshNoteLogDom(idea);
+      };
+    });
+
+    const saveEditedNote = async (nid) => {
+      const ta = container.querySelector(`[data-edit-note-text="${nid}"]`);
+      const sel = container.querySelector(`[data-edit-note-type="${nid}"]`);
+      const content = (ta?.value || "").trim();
+      const note_type = sel?.value || "note";
+      if (!content) return toast("Note content cannot be empty.");
+      const saveBtn = container.querySelector(`[data-save-note="${nid}"]`);
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const res = await api(`/api/notes/${nid}`, {
+          method: "PUT",
+          body: JSON.stringify({ content, note_type }),
+        });
+        state.ideaNotesCache[ideaId] = res.notes || [];
+        const liveIdea = state.ideas.find((x) => x.id === ideaId);
+        if (liveIdea) liveIdea.notes_count = state.ideaNotesCache[ideaId].length;
+        state.editingNoteId = null;
+        refreshNoteLogDom(liveIdea || idea);
+        toast("Note updated");
+      } catch (err) {
+        if (saveBtn) saveBtn.disabled = false;
+        toast(err.message || "Failed to update note");
+      }
+    };
+
+    container.querySelectorAll("[data-save-note]").forEach((btn) => {
+      btn.onclick = () => saveEditedNote(Number(btn.dataset.saveNote));
+    });
+
+    container.querySelectorAll("[data-edit-note-text]").forEach((ta) => {
+      ta.onkeydown = (e) => {
+        const nid = Number(ta.dataset.editNoteText);
+        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          saveEditedNote(nid);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          state.editingNoteId = null;
+          refreshNoteLogDom(idea);
+        }
+      };
+    });
+
+    container.querySelectorAll("[data-del-note]").forEach((btn) => {
+      btn.onclick = async () => {
+        const nid = Number(btn.dataset.delNote);
+        const existingNotes = state.ideaNotesCache[ideaId] || [];
+        const deletedNote = existingNotes.find((x) => x.id === nid);
+        btn.disabled = true;
+        try {
+          await api(`/api/notes/${nid}`, { method: "DELETE" });
+          const next = (state.ideaNotesCache[ideaId] || []).filter((x) => x.id !== nid);
+          state.ideaNotesCache[ideaId] = next;
+          if (state.editingNoteId === nid) state.editingNoteId = null;
+          const liveIdea = state.ideas.find((x) => x.id === ideaId);
+          if (liveIdea) liveIdea.notes_count = next.length;
+          refreshNoteLogDom(liveIdea || idea);
+          if (state.view === "explore") renderExplore();
+          toast("Note removed", deletedNote ? {
+            actionLabel: "Undo",
+            duration: 6000,
+            onAction: async () => {
+              try {
+                const res = await api(`/api/ideas/${ideaId}/notes`, {
+                  method: "POST",
+                  body: JSON.stringify({ content: deletedNote.content, note_type: deletedNote.note_type }),
+                });
+                state.ideaNotesCache[ideaId] = res.notes || [];
+                const targetIdea = state.ideas.find((x) => x.id === ideaId);
+                if (targetIdea) targetIdea.notes_count = state.ideaNotesCache[ideaId].length;
+                if (state.activeIdeaId === ideaId && targetIdea) refreshNoteLogDom(targetIdea);
+                if (state.view === "explore") renderExplore();
+                toast("Note restored");
+              } catch (err) {
+                toast(err.message || "Could not restore note");
+              }
+            },
+          } : {});
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message || "Failed to delete note");
+        }
+      };
+    });
   }
 
   function replaceIdeaInState(updated) {
@@ -2706,7 +2869,26 @@
         renderStagingArea();
       };
     });
-    document.getElementById("clearStagedBtn").onclick = () => { state.staged = null; state.streamProgress = null; renderDump(); };
+    document.getElementById("clearStagedBtn").onclick = () => {
+      const backupStaged = JSON.parse(JSON.stringify(state.staged));
+      const backupProgress = state.streamProgress ? JSON.parse(JSON.stringify(state.streamProgress)) : null;
+      const discardedCount = (backupStaged?.ideas || []).length;
+      state.staged = null;
+      state.streamProgress = null;
+      renderDump();
+      if (discardedCount > 0) {
+        toast(`Discarded ${discardedCount} staged card${discardedCount === 1 ? "" : "s"}`, {
+          actionLabel: "Undo",
+          duration: 6000,
+          onAction: () => {
+            state.staged = backupStaged;
+            state.streamProgress = backupProgress;
+            if (state.view === "dump") renderDump();
+            toast("Staged cards restored");
+          },
+        });
+      }
+    };
     document.getElementById("commitStagedBtn").onclick = async () => {
       const btn = document.getElementById("commitStagedBtn");
       btn.disabled = true;
@@ -2778,17 +2960,98 @@
   }
 
   /* ==================== SETTINGS, API KEYS, IMPORT & AUDIT ==================== */
+  function renderAuditRowsHtml() {
+    return state.audit.map((r) => `
+      <tr>
+        <td class="sub">${esc(r.created_at)}</td>
+        <td>${esc(r.action)}</td>
+        <td>${esc(r.provider)} ${r.model ? `· ${esc(r.model)}` : ""}</td>
+        <td>${r.items_count}</td>
+        <td>${r.latency_ms} ms</td>
+        <td><span class="badge ${r.status === "ok" ? "green" : "red"}">${esc(r.status)}</span> ${r.error_msg ? `<div class="sub">${esc(r.error_msg)}</div>` : ""}</td>
+      </tr>
+    `).join("");
+  }
+
+  function setProviderBanner(provider, type, text) {
+    const key = provider === "openai" ? "openaiStatusBanner" : "geminiStatusBanner";
+    const id = provider === "openai" ? "openAiStatusBanner" : "geminiStatusBanner";
+    state[key] = text ? { type, text } : null;
+    const bannerEl = document.getElementById(id);
+    if (!bannerEl) return;
+    if (!text) {
+      bannerEl.className = "status-banner hidden";
+      bannerEl.textContent = "";
+      return;
+    }
+    bannerEl.className = `status-banner ${type}`;
+    bannerEl.textContent = text;
+  }
+
+  function syncSettingsProviderCardMeta(provider) {
+    const a = state.settings.api || {};
+    if (provider === "openai") {
+      const badge = document.getElementById("openAiConfigBadge");
+      if (badge) {
+        badge.className = `badge ${a.openai_configured ? "green" : "amber"}`;
+        badge.textContent = a.openai_configured ? `Configured (${a.openai_masked})` : "Not Set";
+      }
+      const keyInp = document.getElementById("inOpenAiKey");
+      if (keyInp) keyInp.placeholder = a.openai_configured ? "Leave blank to keep saved key" : "sk-...";
+      const clrBtn = document.getElementById("clearOpenAiBtn");
+      if (clrBtn) clrBtn.classList.toggle("hidden", !a.openai_configured);
+      const list = document.getElementById("openAiModelList");
+      if (list && a.openai_model && ![...list.options].some((o) => o.value === a.openai_model)) {
+        const opt = document.createElement("option");
+        opt.value = a.openai_model;
+        list.appendChild(opt);
+      }
+    } else {
+      const badge = document.getElementById("geminiConfigBadge");
+      if (badge) {
+        badge.className = `badge ${a.gemini_configured ? "green" : "amber"}`;
+        badge.textContent = a.gemini_configured ? `Configured (${a.gemini_masked})` : "Not Set";
+      }
+      const keyInp = document.getElementById("inGeminiKey");
+      if (keyInp) keyInp.placeholder = a.gemini_configured ? "Leave blank to keep saved key" : "AIza...";
+      const clrBtn = document.getElementById("clearGeminiBtn");
+      if (clrBtn) clrBtn.classList.toggle("hidden", !a.gemini_configured);
+      const list = document.getElementById("geminiModelList");
+      if (list && a.gemini_model && ![...list.options].some((o) => o.value === a.gemini_model)) {
+        const opt = document.createElement("option");
+        opt.value = a.gemini_model;
+        list.appendChild(opt);
+      }
+    }
+    updateSidebarChrome();
+  }
+
+  async function refreshSettingsAuditOnly() {
+    try {
+      const res = await api("/api/audit");
+      state.audit = res.audit || [];
+      const tbody = document.getElementById("settingsAuditBody");
+      if (tbody) tbody.innerHTML = renderAuditRowsHtml();
+    } catch {}
+  }
+
   function renderSettings() {
     const el = document.getElementById("view-settings");
     const a = state.settings.api || {};
     const offlineCount = state.ideas.filter((i) => i.analysis_source === "offline").length;
+    const openAiPresets = ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"];
+    if (a.openai_model && !openAiPresets.includes(a.openai_model)) openAiPresets.unshift(a.openai_model);
+    const geminiPresets = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+    if (a.gemini_model && !geminiPresets.includes(a.gemini_model)) geminiPresets.unshift(a.gemini_model);
+    const oBanner = state.openaiStatusBanner;
+    const gBanner = state.geminiStatusBanner;
 
     el.innerHTML = `
       <div class="grid-2 mb-16">
         <div class="card stack">
           <div class="row-between">
             <strong>OpenAI (GPT) API — Recommended Default</strong>
-            <span class="badge ${a.openai_configured ? "green" : "amber"}">${a.openai_configured ? `Configured (${a.openai_masked})` : "Not Set"}</span>
+            <span class="badge ${a.openai_configured ? "green" : "amber"}" id="openAiConfigBadge">${a.openai_configured ? `Configured (${a.openai_masked})` : "Not Set"}</span>
           </div>
           <p class="sub" style="margin:0;">Stored locally in gitignored <code>.env.local</code> on your PC only — never exported or logged.</p>
           <div>
@@ -2796,22 +3059,28 @@
             <input class="input" type="password" id="inOpenAiKey" placeholder="${a.openai_configured ? "Leave blank to keep saved key" : "sk-..."}" />
           </div>
           <div>
-            <label class="sub">Model</label>
-            <select class="select" id="inOpenAiModel">
-              ${["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"].map((m) => `<option value="${m}" ${a.openai_model === m ? "selected" : ""}>${m}</option>`).join("")}
-            </select>
+            <label class="sub">Model (pick preset or type custom)</label>
+            <input class="input" type="text" id="inOpenAiModel" list="openAiModelList" value="${esc(a.openai_model || "gpt-4o-mini")}" placeholder="gpt-4o-mini" />
+            <datalist id="openAiModelList">
+              ${openAiPresets.map((m) => `<option value="${esc(m)}"></option>`).join("")}
+            </datalist>
+          </div>
+          <div>
+            <label class="sub">Base URL (OpenAI-compatible: Ollama, LM Studio, OpenRouter)</label>
+            <input class="input" type="url" id="inOpenAiBaseUrl" value="${esc(a.openai_base_url || "https://api.openai.com/v1")}" placeholder="https://api.openai.com/v1" />
           </div>
           <div class="btn-row">
             <button class="primary-btn" id="saveOpenAiBtn">Save GPT Config</button>
             <button class="ghost-btn" id="testOpenAiBtn">Test Connection</button>
-            ${a.openai_configured ? `<button class="danger-btn" id="clearOpenAiBtn">Remove Key</button>` : ""}
+            <button class="danger-btn ${a.openai_configured ? "" : "hidden"}" id="clearOpenAiBtn">Remove Key</button>
           </div>
+          <div class="status-banner ${oBanner ? oBanner.type : "hidden"}" id="openAiStatusBanner">${oBanner ? esc(oBanner.text) : ""}</div>
         </div>
 
         <div class="card stack">
           <div class="row-between">
             <strong>Google Gemini API — Optional Alternative</strong>
-            <span class="badge ${a.gemini_configured ? "green" : "amber"}">${a.gemini_configured ? `Configured (${a.gemini_masked})` : "Not Set"}</span>
+            <span class="badge ${a.gemini_configured ? "green" : "amber"}" id="geminiConfigBadge">${a.gemini_configured ? `Configured (${a.gemini_masked})` : "Not Set"}</span>
           </div>
           <p class="sub" style="margin:0;">Get a free/low-cost key from Google AI Studio and paste it locally below.</p>
           <div>
@@ -2819,16 +3088,18 @@
             <input class="input" type="password" id="inGeminiKey" placeholder="${a.gemini_configured ? "Leave blank to keep saved key" : "AIza..."}" />
           </div>
           <div>
-            <label class="sub">Model</label>
-            <select class="select" id="inGeminiModel">
-              ${["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"].map((m) => `<option value="${m}" ${a.gemini_model === m ? "selected" : ""}>${m}</option>`).join("")}
-            </select>
+            <label class="sub">Model (pick preset or type custom)</label>
+            <input class="input" type="text" id="inGeminiModel" list="geminiModelList" value="${esc(a.gemini_model || "gemini-2.5-flash")}" placeholder="gemini-2.5-flash" />
+            <datalist id="geminiModelList">
+              ${geminiPresets.map((m) => `<option value="${esc(m)}"></option>`).join("")}
+            </datalist>
           </div>
           <div class="btn-row">
             <button class="primary-btn" id="saveGeminiBtn">Save Gemini Config</button>
             <button class="ghost-btn" id="testGeminiBtn">Test Connection</button>
-            ${a.gemini_configured ? `<button class="danger-btn" id="clearGeminiBtn">Remove Key</button>` : ""}
+            <button class="danger-btn ${a.gemini_configured ? "" : "hidden"}" id="clearGeminiBtn">Remove Key</button>
           </div>
+          <div class="status-banner ${gBanner ? gBanner.type : "hidden"}" id="geminiStatusBanner">${gBanner ? esc(gBanner.text) : ""}</div>
         </div>
       </div>
 
@@ -2875,17 +3146,8 @@
         <strong style="display:block;margin-bottom:10px;">Recent Analysis Audit Log</strong>
         <table class="data-table">
           <thead><tr><th>When</th><th>Action</th><th>Provider / Model</th><th>Items</th><th>Latency</th><th>Status</th></tr></thead>
-          <tbody>
-            ${state.audit.map((r) => `
-              <tr>
-                <td class="sub">${esc(r.created_at)}</td>
-                <td>${esc(r.action)}</td>
-                <td>${esc(r.provider)} ${r.model ? `· ${esc(r.model)}` : ""}</td>
-                <td>${r.items_count}</td>
-                <td>${r.latency_ms} ms</td>
-                <td><span class="badge ${r.status === "ok" ? "green" : "red"}">${esc(r.status)}</span> ${r.error_msg ? `<div class="sub">${esc(r.error_msg)}</div>` : ""}</td>
-              </tr>
-            `).join("")}
+          <tbody id="settingsAuditBody">
+            ${renderAuditRowsHtml()}
           </tbody>
         </table>
       </div>
@@ -2893,27 +3155,36 @@
 
     document.getElementById("saveOpenAiBtn").onclick = async () => {
       try {
-        const k = document.getElementById("inOpenAiKey").value.trim();
-        const payload = { OPENAI_MODEL: document.getElementById("inOpenAiModel").value };
+        const keyInp = document.getElementById("inOpenAiKey");
+        const k = keyInp.value.trim();
+        const model = document.getElementById("inOpenAiModel").value.trim() || "gpt-4o-mini";
+        const baseUrl = document.getElementById("inOpenAiBaseUrl").value.trim() || "https://api.openai.com/v1";
+        const payload = { OPENAI_MODEL: model, OPENAI_BASE_URL: baseUrl };
         if (k) payload.OPENAI_API_KEY = k;
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-        updateSidebarChrome();
+        if (k) keyInp.value = "";
+        syncSettingsProviderCardMeta("openai");
+        setProviderBanner("openai", "ok", `Saved OpenAI config (${model} · ${baseUrl})`);
         toast("OpenAI settings saved to .env.local");
-        renderSettings();
       } catch (err) {
+        setProviderBanner("openai", "err", err.message);
         toast(err.message);
       }
     };
     document.getElementById("saveGeminiBtn").onclick = async () => {
       try {
-        const k = document.getElementById("inGeminiKey").value.trim();
-        const payload = { GEMINI_MODEL: document.getElementById("inGeminiModel").value };
+        const keyInp = document.getElementById("inGeminiKey");
+        const k = keyInp.value.trim();
+        const model = document.getElementById("inGeminiModel").value.trim() || "gemini-2.5-flash";
+        const payload = { GEMINI_MODEL: model };
         if (k) payload.GEMINI_API_KEY = k;
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
-        updateSidebarChrome();
+        if (k) keyInp.value = "";
+        syncSettingsProviderCardMeta("gemini");
+        setProviderBanner("gemini", "ok", `Saved Gemini config (${model})`);
         toast("Gemini settings saved to .env.local");
-        renderSettings();
       } catch (err) {
+        setProviderBanner("gemini", "err", err.message);
         toast(err.message);
       }
     };
@@ -2921,10 +3192,11 @@
     if (clrO) clrO.onclick = async () => {
       try {
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify({ OPENAI_API_KEY: "__CLEAR__" }) });
-        updateSidebarChrome();
+        syncSettingsProviderCardMeta("openai");
+        setProviderBanner("openai", "ok", "Removed OpenAI key from .env.local");
         toast("Removed OpenAI key");
-        renderSettings();
       } catch (err) {
+        setProviderBanner("openai", "err", err.message);
         toast(err.message);
       }
     };
@@ -2932,10 +3204,11 @@
     if (clrG) clrG.onclick = async () => {
       try {
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify({ GEMINI_API_KEY: "__CLEAR__" }) });
-        updateSidebarChrome();
+        syncSettingsProviderCardMeta("gemini");
+        setProviderBanner("gemini", "ok", "Removed Gemini key from .env.local");
         toast("Removed Gemini key");
-        renderSettings();
       } catch (err) {
+        setProviderBanner("gemini", "err", err.message);
         toast(err.message);
       }
     };
@@ -2943,36 +3216,52 @@
     document.getElementById("testOpenAiBtn").onclick = async () => {
       try {
         toast("Testing OpenAI connection…");
+        const model = document.getElementById("inOpenAiModel").value.trim() || "gpt-4o-mini";
+        const baseUrl = document.getElementById("inOpenAiBaseUrl").value.trim() || "https://api.openai.com/v1";
         const res = await api("/api/settings/test-key", {
           method: "POST",
           body: JSON.stringify({
             provider: "openai",
             api_key: document.getElementById("inOpenAiKey").value.trim(),
-            model: document.getElementById("inOpenAiModel").value,
+            model,
+            base_url: baseUrl,
           }),
         });
-        await loadBootstrap();
-        renderSettings();
+        setProviderBanner(
+          "openai",
+          res.ok ? "ok" : "err",
+          res.ok ? `OpenAI OK (${res.latency_ms} ms) — ${res.model || model}` : `OpenAI Error: ${res.message}`
+        );
+        await refreshSettingsAuditOnly();
+        updateSidebarChrome();
         toast(res.ok ? `OpenAI OK (${res.latency_ms} ms)` : `OpenAI Error: ${res.message}`);
       } catch (err) {
+        setProviderBanner("openai", "err", err.message);
         toast(err.message);
       }
     };
     document.getElementById("testGeminiBtn").onclick = async () => {
       try {
         toast("Testing Gemini connection…");
+        const model = document.getElementById("inGeminiModel").value.trim() || "gemini-2.5-flash";
         const res = await api("/api/settings/test-key", {
           method: "POST",
           body: JSON.stringify({
             provider: "gemini",
             api_key: document.getElementById("inGeminiKey").value.trim(),
-            model: document.getElementById("inGeminiModel").value,
+            model,
           }),
         });
-        await loadBootstrap();
-        renderSettings();
+        setProviderBanner(
+          "gemini",
+          res.ok ? "ok" : "err",
+          res.ok ? `Gemini OK (${res.latency_ms} ms) — ${res.model || model}` : `Gemini Error: ${res.message}`
+        );
+        await refreshSettingsAuditOnly();
+        updateSidebarChrome();
         toast(res.ok ? `Gemini OK (${res.latency_ms} ms)` : `Gemini Error: ${res.message}`);
       } catch (err) {
+        setProviderBanner("gemini", "err", err.message);
         toast(err.message);
       }
     };

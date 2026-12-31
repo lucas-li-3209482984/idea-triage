@@ -54,6 +54,7 @@ from app_db import (
     list_workbench_runs,
     save_workbench_run,
     serialize_idea,
+    update_idea_note,
 )
 from seed_data import CANONICAL_SKILLS, CATEGORIES, RAW_SAMPLE_DUMP
 
@@ -1258,6 +1259,28 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         if env_updates:
                             save_env_local(base_dir, env_updates)
                         self._send_json(_get_settings(conn, base_dir))
+                        return
+
+                    if path.startswith("/api/notes/"):
+                        parts = path.strip("/").split("/")
+                        if len(parts) != 3 or parts[0] != "api" or parts[1] != "notes":
+                            self._send_json({"error": "Endpoint not found"}, 404)
+                            return
+                        nid = _parse_idea_id(parts[2])
+                        content = str(body.get("content", "")).strip()
+                        if not content:
+                            self._send_json({"error": "Note content cannot be empty."}, 400)
+                            return
+                        raw_nt = body.get("note_type")
+                        note_type = None if raw_nt is None else str(raw_nt).strip().lower()
+                        if note_type is not None and note_type not in VALID_NOTE_TYPES:
+                            note_type = "note"
+                        updated = update_idea_note(conn, nid, content, note_type=note_type)
+                        if not updated:
+                            self._send_json({"error": "Note not found"}, 404)
+                            return
+                        notes = get_notes_for_idea(conn, int(updated["idea_id"]))
+                        self._send_json({"note": updated, "notes": notes, "notes_count": len(notes)})
                         return
 
                     if path.startswith("/api/ideas/"):

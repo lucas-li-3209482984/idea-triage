@@ -945,9 +945,17 @@ html[data-theme="light"] .badge.blue { color: var(--color-primary); }
 }
 .note-compose-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--space-xs);
   margin-bottom: var(--space-sm);
+}
+.note-compose-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 58px;
+  line-height: 1.45;
+  padding: 8px 11px;
+  resize: vertical;
 }
 .note-compose-row .primary-btn {
   white-space: nowrap;
@@ -957,7 +965,7 @@ html[data-theme="light"] .badge.blue { color: var(--color-primary); }
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);
-  max-height: 280px;
+  max-height: 320px;
   overflow-y: auto;
 }
 .note-log-item {
@@ -972,6 +980,17 @@ html[data-theme="light"] .badge.blue { color: var(--color-primary); }
   margin-top: 4px;
   white-space: pre-wrap;
   line-height: 1.5;
+}
+.note-edit-btn {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.note-edit-input {
+  min-height: 68px;
+  line-height: 1.45;
+  padding: 8px 11px;
+  resize: vertical;
 }
 .note-del-btn {
   width: 26px;
@@ -1423,6 +1442,10 @@ html[data-theme="light"] .skill-detail-line { color: var(--color-primary); }
   position: fixed;
   bottom: 22px;
   right: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  max-width: min(460px, calc(100vw - 32px));
   background: var(--color-inverse-canvas);
   color: var(--color-inverse-ink);
   padding: 10px 16px;
@@ -1430,8 +1453,28 @@ html[data-theme="light"] .skill-detail-line { color: var(--color-primary); }
   font-size: 13px;
   font-weight: 500;
   z-index: 90;
-  pointer-events: none;
+  pointer-events: auto;
   border: 1px solid var(--color-hairline);
+}
+.toast-msg {
+  flex: 1;
+  min-width: 0;
+}
+.toast-action-btn {
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.toast-action-btn:hover {
+  background: var(--color-primary-hover);
 }
 html[data-theme="light"] .toast {
   background: var(--color-surface-1);

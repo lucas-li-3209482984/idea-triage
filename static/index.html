@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Idea Atlas &amp; Roadmap Forge</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">IA</div>
+        <div>
+          <div class="brand-title">Idea Atlas</div>
+          <div class="brand-sub">Dump · Score · Roadmap</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-view="explore">
+          <span class="dot c-blue"></span> Idea Explorer
+          <span class="nav-pill" id="ideasCountPill">0</span>
+        </button>
+        <button class="nav-btn" data-view="dump">
+          <span class="dot c-green"></span> Brain Dump Inbox
+        </button>
+        <button class="nav-btn" data-view="skills">
+          <span class="dot c-purple"></span> Skill Leverage Map
+        </button>
+        <div class="nav-sep"></div>
+        <button class="nav-btn" data-view="settings">
+          <span class="dot c-amber"></span> AI API &amp; Export
+        </button>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="engine-pill" id="sidebarEngineStatus">Checking engine…</div>
+        <button class="ghost-btn full" id="reopenGuideBtn">How to Use (3 Steps)</button>
+        <button class="ghost-btn full" id="themeToggleBtn">Switch Light / Dark</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">Idea Explorer</h1>
+          <p class="sub" id="pageSub">Every messy thought turned into clear scores, skills, similar projects &amp; step-by-step roadmaps.</p>
+        </div>
+        <div class="btn-row" id="topActions"></div>
+      </header>
+
+      <section id="view-explore" class="view active"></section>
+      <section id="view-dump" class="view"></section>
+      <section id="view-skills" class="view"></section>
+      <section id="view-settings" class="view"></section>
+    </main>
+  </div>
+
+  <!-- Deep Roadmap Blueprint Drawer / Modal -->
+  <div class="backdrop hidden" id="roadmapModal">
+    <div class="blueprint-modal">
+      <div class="bp-head">
+        <div style="min-width:0;">
+          <div class="btn-row" id="bpMetaBadges" style="margin-bottom:6px;"></div>
+          <h2 id="bpTitle" style="margin:0;">Project Roadmap</h2>
+        </div>
+        <div class="btn-row" style="flex-shrink:0;">
+          <button class="ghost-btn" id="bpCopySpecBtn" title="Copy structured Markdown build spec with pull-prompting instructions">📋 Copy Agent Build Spec</button>
+          <button class="ghost-btn" id="bpReanalyzeBtn" title="Deep-enrich using OpenAI GPT or Gemini">✨ Re-Analyze with AI</button>
+          <button class="icon-btn" id="bpCloseBtn" title="Close (Esc)">✕</button>
+        </div>
+      </div>
+      <div class="bp-body" id="bpBody"></div>
+      <div class="bp-foot" id="bpFoot"></div>
+    </div>
+  </div>
+
+  <!-- Structured Create New Idea Modal -->
+  <div class="backdrop hidden" id="createIdeaModal">
+    <div class="blueprint-modal create-modal">
+      <div class="bp-head">
+        <div>
+          <span class="badge green" style="margin-bottom:6px;">Structured Entry</span>
+          <h2 style="margin:0;">Create New Idea</h2>
+        </div>
+        <button class="icon-btn" id="createCloseBtn" title="Close (Esc)">✕</button>
+      </div>
+      <div class="bp-body" id="createIdeaBody"></div>
+      <div class="bp-foot" id="createIdeaFoot"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

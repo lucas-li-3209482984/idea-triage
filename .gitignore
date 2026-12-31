@@ -1,0 +1,10 @@
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+__pycache__/
+*.py[cod]
+.env
+.env.local
+seed_data.local.py
+*.log

@@ -1,0 +1,764 @@
+"""Comprehensive unit and live HTTP integration tests for Idea Atlas & Roadmap Forge."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from analyzer import (
+    _extract_json_object,
+    analyze_offline,
+    analyze_with_gemini,
+    analyze_with_openai,
+    chunk_raw_dump,
+    normalize_idea_dict,
+    public_api_status,
+    save_env_local,
+    split_raw_dump,
+)
+from app_db import (
+    aggregate_skills,
+    compute_related_ideas,
+    export_markdown,
+    get_conn,
+    init_db,
+    insert_idea,
+    serialize_idea,
+)
+from seed_data import CANONICAL_SKILLS, CATEGORIES, RAW_SAMPLE_DUMP, SEEDED_IDEAS
+from server import _find_git_executable, make_handler
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict):
+        self._bytes = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._bytes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestIdeaAtlas(unittest.TestCase):
+    def test_all_seeded_ideas_complete_and_clean_cleanup(self):
+        self.assertEqual(len(SEEDED_IDEAS), 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ideas.db"
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                rows = conn.execute("SELECT * FROM ideas ORDER BY id ASC").fetchall()
+                ideas = [serialize_idea(r) for r in rows]
+                self.assertEqual(len(ideas), 8)
+                for idea in ideas:
+                    self.assertTrue(idea["original_text"], f"Missing original_text on {idea['title']}")
+                    self.assertIn(idea["category"], CATEGORIES)
+                    self.assertGreaterEqual(idea["difficulty_score"], 1)
+                    self.assertLessEqual(idea["difficulty_score"], 10)
+                    self.assertGreaterEqual(idea["usefulness_score"], 1)
+                    self.assertLessEqual(idea["usefulness_score"], 10)
+                    self.assertGreaterEqual(idea["industry_relevancy_score"], 1)
+                    self.assertLessEqual(idea["industry_relevancy_score"], 10)
+                    rm = idea["roadmap"]
+                    self.assertTrue(rm.get("first_15_min"), f"Missing first_15_min on {idea['title']}")
+                    self.assertEqual(len(rm.get("phases", [])), 3, f"Expected 3 phases on {idea['title']}")
+                    self.assertGreaterEqual(len(rm.get("similar_projects", [])), 1, f"Missing similar_projects on {idea['title']}")
+                    self.assertGreaterEqual(len(rm.get("learning_resources", [])), 1, f"Missing learning_resources on {idea['title']}")
+
+    def test_offline_splitter_and_analyzer(self):
+        chunks = split_raw_dump(RAW_SAMPLE_DUMP)
+        self.assertEqual(len(chunks), 8)
+
+        sample = (
+            "build a wireless esp32 bluetooth media controller with rotary knob\n\n"
+            "make a chrome extension that limits youtube tab volume automatically\n\n"
+            "clean mechanical keyboard keycaps and pc dust filters"
+        )
+        ideas = analyze_offline(sample)
+        self.assertEqual(len(ideas), 3)
+        self.assertEqual(ideas[0]["category"], "Hardware & Embedded")
+        self.assertEqual(ideas[1]["category"], "Browser & Desktop Tools")
+        self.assertEqual(ideas[2]["category"], "Everyday Maintenance & Media")
+        for idea in ideas:
+            self.assertEqual(idea["analysis_source"], "offline")
+            self.assertTrue(idea["roadmap"]["first_15_min"])
+            self.assertEqual(len(idea["roadmap"]["phases"]), 3)
+
+    def test_url_sanitization_and_clamping(self):
+        norm = normalize_idea_dict(
+            {
+                "title": "Test",
+                "difficulty_score": 99,
+                "usefulness_score": -5,
+                "industry_relevancy_score": 8,
+                "roadmap": {
+                    "similar_projects": [
+                        {"name": "Bad Link", "url": "javascript:alert(1)"},
+                        {"name": "Good Link", "url": "https://github.com/promptfoo/promptfoo"},
+                    ]
+                },
+            }
+        )
+        self.assertEqual(norm["difficulty_score"], 10)
+        self.assertEqual(norm["usefulness_score"], 1)
+        self.assertEqual(norm["roadmap"]["similar_projects"][0]["url"], "")
+        self.assertEqual(norm["roadmap"]["similar_projects"][1]["url"], "https://github.com/promptfoo/promptfoo")
+
+    def test_openai_and_gemini_adapters_and_secret_redaction(self):
+        mock_ai_json = {
+            "ideas": [
+                {
+                    "title": "Per-Tab Limiter",
+                    "original_text": "tab volume limiter",
+                    "summary": "Controls each tab independently.",
+                    "category": "Browser & Desktop Tools",
+                    "difficulty_score": 6,
+                    "usefulness_score": 9,
+                    "industry_relevancy_score": 8,
+                    "skills": [{"name": "Web Audio API", "level": "core", "why": "Audio DSP"}],
+                    "roadmap": {
+                        "first_15_min": "Clone Chrome tabCapture sample",
+                        "phases": [{"phase_num": 1, "title": "MVP", "steps": ["Build manifest.json"]}],
+                        "similar_projects": [{"name": "Chrome Samples", "url": "https://github.com/GoogleChrome/chrome-extensions-samples"}],
+                        "learning_resources": [{"title": "MDN Web Audio", "url": "https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API"}],
+                    },
+                }
+            ]
+        }
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_FakeHTTPResponse({"choices": [{"message": {"content": json.dumps(mock_ai_json)}}]}),
+        ):
+            out = analyze_with_openai("tab volume limiter", api_key="sk-test-secret-123456")
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0]["analysis_source"], "openai")
+            self.assertEqual(out[0]["title"], "Per-Tab Limiter")
+
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=_FakeHTTPResponse({"candidates": [{"content": {"parts": [{"text": json.dumps(mock_ai_json)}]}}]}),
+        ):
+            out = analyze_with_gemini("tab volume limiter", api_key="AIzaSy-secret-abcdefg")
+            self.assertEqual(len(out), 1)
+            self.assertEqual(out[0]["analysis_source"], "gemini")
+
+        # Verify API key is NEVER leaked inside raised error messages
+        secret = "AIzaSySuperSecretLeakCheck999"
+        err = urllib.error.HTTPError(
+            url=f"https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key={secret}",
+            code=403,
+            msg="Forbidden",
+            hdrs=None,
+            fp=io.BytesIO(f"Invalid key={secret}".encode("utf-8")),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(RuntimeError) as ctx:
+                analyze_with_gemini("hello", api_key=secret)
+            self.assertNotIn(secret, str(ctx.exception))
+        err.close()
+
+    def test_live_http_api_and_zero_secret_leak_in_exports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = base / "ideas.db"
+            secret = "sk-live-never-export-987654321"
+            save_env_local(base, {"OPENAI_API_KEY": secret})
+            self.assertTrue(public_api_status(base)["openai_configured"])
+            self.assertNotIn(secret, json.dumps(public_api_status(base)))
+
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                boot = json.loads(urllib.request.urlopen(f"{url}/api/bootstrap").read().decode())
+                self.assertEqual(len(boot["ideas"]), 8)
+                self.assertGreater(len(boot["skills"]), 8)
+                self.assertNotIn(secret, json.dumps(boot))
+
+                # Offline analyze + bulk commit
+                req = urllib.request.Request(
+                    f"{url}/api/analyze",
+                    data=json.dumps({"raw_text": "build an arduino plant moisture sensor", "provider": "offline"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                staged = json.loads(urllib.request.urlopen(req).read().decode())
+                self.assertEqual(len(staged["ideas"]), 1)
+                self.assertEqual(staged["provider_used"], "offline")
+
+                req2 = urllib.request.Request(
+                    f"{url}/api/ideas/bulk",
+                    data=json.dumps({"raw_text": "plant sensor", "provider_used": "offline", "ideas": staged["ideas"]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                saved = json.loads(urllib.request.urlopen(req2).read().decode())
+                new_id = saved["created"][0]["id"]
+                step_id = saved["created"][0]["roadmap"]["phases"][0]["steps"][0]["id"]
+
+                # Toggle roadmap step checkbox and verify persistence
+                req3 = urllib.request.Request(
+                    f"{url}/api/ideas/{new_id}",
+                    data=json.dumps({"toggle_step_id": step_id, "done": True, "status": "in_progress"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                updated = json.loads(urllib.request.urlopen(req3).read().decode())
+                self.assertEqual(updated["idea"]["progress"]["done"], 1)
+                self.assertEqual(updated["idea"]["status"], "in_progress")
+
+                # Verify Markdown & JSON exports work and NEVER leak keys
+                md = urllib.request.urlopen(f"{url}/api/export.md").read().decode()
+                self.assertIn("Rotary Macro Pad", md)
+                self.assertNotIn(secret, md)
+
+                js_exp = urllib.request.urlopen(f"{url}/api/export.json").read().decode()
+                self.assertNotIn(secret, js_exp)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_canonical_skill_clusters_synergy_and_db_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "ideas.db"
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                ideas = [serialize_idea(r) for r in conn.execute("SELECT * FROM ideas ORDER BY id ASC").fetchall()]
+
+            canonical_set = set(CANONICAL_SKILLS)
+            for idea in ideas:
+                for sk in idea["skills"]:
+                    self.assertIn(sk["name"], canonical_set, f"Non-canonical skill on {idea['title']}: {sk['name']}")
+                    self.assertNotIn("`", sk["name"], f"Backtick in skill name on {idea['title']}: {sk['name']}")
+
+            agg = aggregate_skills(ideas)
+            by_name = {s["name"]: s["count"] for s in agg}
+            self.assertGreaterEqual(agg[0]["count"], 3)
+            self.assertGreaterEqual(by_name.get("Python", 0), 3)
+            self.assertGreaterEqual(by_name.get("Prompt Engineering & LLM Evals", 0), 2)
+            self.assertGreaterEqual(by_name.get("Desktop & OS Automation", 0), 2)
+
+            related = compute_related_ideas(ideas)
+            rss_idea = next(i for i in ideas if "RSS" in i["title"])
+            eval_idea = next(i for i in ideas if "Sycophancy" in i["title"])
+            vol_idea = next(i for i in ideas if "Per-Tab Audio" in i["title"])
+            rss_rel_ids = {r["id"] for r in related[rss_idea["id"]]}
+            self.assertIn(eval_idea["id"], rss_rel_ids)
+
+            # Simulate legacy DB with old non-canonical skill names + custom user idea, verify init_db migrates cleanly
+            with get_conn(db) as conn:
+                conn.execute(
+                    "UPDATE ideas SET skills_json = ? WHERE id = ?",
+                    (json.dumps([{"name": "Chrome Extension Manifest V3 (`tabCapture`)", "level": "core", "why": "old"}]), vol_idea["id"]),
+                )
+                user_id = insert_idea(
+                    conn,
+                    normalize_idea_dict({"title": "My Custom User Project", "original_text": "custom"}),
+                    source="manual",
+                )
+
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                migrated_vol = serialize_idea(conn.execute("SELECT * FROM ideas WHERE id = ?", (vol_idea["id"],)).fetchone())
+                user_row = conn.execute("SELECT * FROM ideas WHERE id = ?", (user_id,)).fetchone()
+            self.assertIsNotNone(user_row)
+            self.assertTrue(all(sk["name"] in canonical_set for sk in migrated_vol["skills"]))
+            self.assertTrue(all("`" not in sk["name"] for sk in migrated_vol["skills"]))
+
+    def test_offline_word_boundaries_no_substring_misfires(self):
+        posture = analyze_offline("build a desk posture coaching monitor")[0]
+        self.assertEqual(posture["category"], "Health & Ergonomics")
+        self.assertGreater(posture["difficulty_score"], 2)
+
+        cloud_cost = analyze_offline("cloud hosting cost calculator")[0]
+        self.assertGreater(cloud_cost["difficulty_score"], 2)
+
+        boost_most = analyze_offline("boost most host metrics dashboard")[0]
+        self.assertGreater(boost_most["difficulty_score"], 2)
+
+        audio_eng = analyze_offline("audio engineering guide")[0]
+        self.assertNotEqual(audio_eng["category"], "Creative & 3D CAD")
+
+        # Verify "academic" does not fire "cad", "mode" does not fire "mod", "apply" does not fire "app", "daily" does not fire "ai"
+        neutral = analyze_offline("daily academic schedule organizer to apply better habits")[0]
+        self.assertNotEqual(neutral["category"], "Creative & 3D CAD")
+        self.assertNotEqual(neutral["category"], "Software & Game Tools")
+
+    def test_splitter_bullets_numbered_lists_and_continuations(self):
+        bullets = "- item Alpha\n- item Beta\n- item Gamma"
+        self.assertEqual(split_raw_dump(bullets), ["item Alpha", "item Beta", "item Gamma"])
+
+        numbered = "1. build a budget tracker\n2) design a desk stand\n• test smart plugs"
+        chunks = split_raw_dump(numbered)
+        self.assertEqual(chunks, ["build a budget tracker", "design a desk stand", "test smart plugs"])
+        analyzed = analyze_offline(numbered)
+        self.assertEqual(len(analyzed), 3)
+        self.assertFalse(analyzed[0]["title"].startswith("1."))
+        self.assertFalse(analyzed[1]["title"].startswith("2)"))
+
+        with_cont = (
+            "- build a focus timer\n"
+            "  ie, something minimal for study blocks\n"
+            "  for example pomodoro with custom chimes\n"
+            "- clean desk cables\n"
+            "  or maybe buy an under-desk tray"
+        )
+        cont_chunks = split_raw_dump(with_cont)
+        self.assertEqual(len(cont_chunks), 2)
+        self.assertIn("for example pomodoro", cont_chunks[0])
+        self.assertIn("or maybe buy", cont_chunks[1])
+
+    def test_extract_json_object_raw_decode(self):
+        messy = 'Sure {here} is your plan:\n{"ideas": [{"title": "Clean JSON"}]}\nExtra trailing note {not json}'
+        parsed = _extract_json_object(messy)
+        self.assertEqual(parsed["ideas"][0]["title"], "Clean JSON")
+
+    def test_reanalyze_non_destructive_put_sanitization_import_and_bad_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = base / "ideas.db"
+            save_env_local(base, {"OPENAI_API_KEY": "sk-mock-reanalyze-key-123456"})
+            init_db(db, seed_demo=True)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                boot = json.loads(urllib.request.urlopen(f"{url}/api/bootstrap").read().decode())
+                target = boot["ideas"][0]
+                tid = target["id"]
+                first_step = target["roadmap"]["phases"][0]["steps"][0]
+
+                # Mark step done, set status + user_notes, and test expanded PUT + javascript: URL sanitization
+                updated_rm = json.loads(json.dumps(target["roadmap"]))
+                updated_rm["phases"][0]["steps"][0]["done"] = True
+                updated_rm["similar_projects"] = [
+                    {"name": "Evil XSS", "kind": "Open Source", "url": "javascript:alert(1)", "takeaway": "Bad"},
+                    {"name": "Safe Repo", "kind": "Open Source", "url": "https://github.com/python/cpython", "takeaway": "Good"},
+                ]
+                updated_rm["learning_resources"] = [
+                    {"title": "Bad Doc", "provider": "Evil", "kind": "Docs", "url": "javascript:void(0)", "why": "Nope"},
+                ]
+                put_req = urllib.request.Request(
+                    f"{url}/api/ideas/{tid}",
+                    data=json.dumps({
+                        "summary": "Updated clean summary",
+                        "est_time": "2 evenings",
+                        "entry_level": "Intermediate",
+                        "item_type": "Browser Extension",
+                        "difficulty_rationale": "Updated diff rationale",
+                        "relevancy_rationale": "Updated rel rationale",
+                        "status": "in_progress",
+                        "user_notes": "Keep this note safe!\nSecond line.",
+                        "skills": [{"name": "Python", "detail": "urllib, json", "level": "core", "why": "Core scripting"}],
+                        "roadmap": updated_rm,
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                put_res = json.loads(urllib.request.urlopen(put_req).read().decode())["idea"]
+                self.assertEqual(put_res["summary"], "Updated clean summary")
+                self.assertEqual(put_res["est_time"], "2 evenings")
+                self.assertEqual(put_res["roadmap"]["similar_projects"][0]["url"], "")
+                self.assertEqual(put_res["roadmap"]["similar_projects"][1]["url"], "https://github.com/python/cpython")
+                self.assertEqual(put_res["roadmap"]["learning_resources"][0]["url"], "")
+                self.assertEqual(put_res["progress"]["done"], 1)
+
+                # Non-destructive reanalyze with mocked AI returning brand-new steps: completed step, notes & status survive!
+                mock_upgraded = [
+                    normalize_idea_dict(
+                        {
+                            "title": put_res["title"] + " (Upgraded)",
+                            "original_text": put_res["original_text"],
+                            "summary": "AI upgraded summary",
+                            "category": put_res["category"],
+                            "difficulty_score": 5,
+                            "usefulness_score": 9,
+                            "industry_relevancy_score": 8,
+                            "skills": [{"name": "Python", "detail": "asyncio", "level": "core", "why": "Async"}],
+                            "roadmap": {
+                                "first_15_min": "Start fresh",
+                                "phases": [
+                                    {
+                                        "phase_num": 1,
+                                        "title": "New Phase 1",
+                                        "steps": [{"id": "new1", "text": "Completely rephrased new step", "done": False}],
+                                    }
+                                ],
+                                "similar_projects": [],
+                                "learning_resources": [],
+                            },
+                        },
+                        source="openai",
+                    )
+                ]
+                with mock.patch("server.analyze_with_openai", return_value=mock_upgraded):
+                    re_req = urllib.request.Request(
+                        f"{url}/api/ideas/{tid}/reanalyze",
+                        data=json.dumps({"provider": "openai"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    re_res = json.loads(urllib.request.urlopen(re_req).read().decode())["idea"]
+
+                self.assertEqual(re_res["status"], "in_progress")
+                self.assertEqual(re_res["user_notes"], "Keep this note safe!\nSecond line.")
+                self.assertGreaterEqual(re_res["progress"]["done"], 1)
+                done_texts = [
+                    st["text"]
+                    for ph in re_res["roadmap"]["phases"]
+                    for st in ph["steps"]
+                    if st.get("done")
+                ]
+                self.assertIn(first_step["text"], done_texts)
+
+                # Also verify matching by normalized step text preserves done=True without duplicating the step
+                mock_same_step = [
+                    normalize_idea_dict(
+                        {
+                            "title": re_res["title"],
+                            "original_text": re_res["original_text"],
+                            "summary": "Second upgrade",
+                            "category": re_res["category"],
+                            "roadmap": {
+                                "first_15_min": "Start fresh",
+                                "phases": [
+                                    {
+                                        "phase_num": 1,
+                                        "title": "Phase 1",
+                                        "steps": [
+                                            {"id": "s_match", "text": first_step["text"], "done": False},
+                                            {"id": "s_other", "text": "Another step", "done": False},
+                                        ],
+                                    }
+                                ],
+                            },
+                        },
+                        source="openai",
+                    )
+                ]
+                with mock.patch("server.analyze_with_openai", return_value=mock_same_step):
+                    re_req2 = urllib.request.Request(
+                        f"{url}/api/ideas/{tid}/reanalyze",
+                        data=json.dumps({"provider": "openai"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    re_res2 = json.loads(urllib.request.urlopen(re_req2).read().decode())["idea"]
+                p1_steps = re_res2["roadmap"]["phases"][0]["steps"]
+                self.assertEqual(len(p1_steps), 2)
+                self.assertTrue(p1_steps[0]["done"])
+                self.assertFalse(p1_steps[1]["done"])
+
+                # Export JSON & test POST /api/import with skip_duplicates=True
+                exported = json.loads(urllib.request.urlopen(f"{url}/api/export.json").read().decode())
+                exported["ideas"].append(
+                    {
+                        "title": "Brand New Imported Backup Idea",
+                        "original_text": "imported from backup",
+                        "summary": "Restored cleanly.",
+                        "category": "AI & Prompt Systems",
+                        "analysis_source": "manual",
+                        "status": "next_up",
+                        "user_notes": "Restored note",
+                        "roadmap": {
+                            "phases": [{"phase_num": 1, "title": "P1", "steps": [{"id": "s1", "text": "Step 1", "done": True}]}],
+                            "similar_projects": [{"name": "Bad", "url": "javascript:alert(1)"}],
+                        },
+                    }
+                )
+                imp_req = urllib.request.Request(
+                    f"{url}/api/import",
+                    data=json.dumps({"ideas": exported["ideas"], "skip_duplicates": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                imp_res = json.loads(urllib.request.urlopen(imp_req).read().decode())
+                self.assertEqual(imp_res["imported"], 1)
+                self.assertEqual(imp_res["skipped"], 8)
+                imported_item = imp_res["ideas"][0]
+                self.assertEqual(imported_item["status"], "next_up")
+                self.assertEqual(imported_item["user_notes"], "Restored note")
+                self.assertEqual(imported_item["progress"]["done"], 1)
+                self.assertEqual(imported_item["roadmap"]["similar_projects"][0]["url"], "")
+
+                # Export Markdown includes pitfalls, definition_of_done, user_notes, and blockquote multiline original_text
+                md = urllib.request.urlopen(f"{url}/api/export.md").read().decode()
+                self.assertIn("**Common Pitfalls:**", md)
+                self.assertIn("**Definition of Done:**", md)
+                self.assertIn("**Personal Notes:**", md)
+                self.assertIn("> Keep this note safe!\n> Second line.", md)
+                self.assertIn("> automate morning rss news digest script with python", md)
+
+                # Malformed JSON & non-integer IDs return clean HTTP 400 (never 500)
+                for bad_url, method, payload in [
+                    (f"{url}/api/ideas/not-an-int", "PUT", b"{}"),
+                    (f"{url}/api/ideas/not-an-int", "DELETE", None),
+                    (f"{url}/api/ideas/abc/reanalyze", "POST", b"{}"),
+                    (f"{url}/api/analyze", "POST", b"{not valid json"),
+                ]:
+                    bad_req = urllib.request.Request(
+                        bad_url,
+                        data=payload,
+                        headers={"Content-Type": "application/json"},
+                        method=method,
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_req)
+                    self.assertEqual(ctx.exception.code, 400)
+                    ctx.exception.close()
+
+                # Verify non-locking DB during LLM call & per-item commits/errors in /api/ideas/batch-enrich
+                with get_conn(db) as conn:
+                    insert_idea(conn, normalize_idea_dict({"title": "Offline One", "original_text": "offline one"}, source="offline"), source="offline")
+                    insert_idea(conn, normalize_idea_dict({"title": "Offline Two", "original_text": "offline two"}, source="offline"), source="offline")
+
+                def _mock_batch_ai(raw_text, *args, **kwargs):
+                    # Prove SQLite is NOT locked while LLM HTTP call is in flight
+                    with get_conn(db) as c_check:
+                        c_check.execute("UPDATE settings SET value = value WHERE key = 'theme'")
+                    if "offline two" in raw_text.lower():
+                        raise RuntimeError("Simulated API rate limit on second item")
+                    return [
+                        normalize_idea_dict(
+                            {
+                                "title": "Enriched Offline One",
+                                "original_text": raw_text,
+                                "summary": "Upgraded by mock AI",
+                                "category": "AI & Prompt Systems",
+                            },
+                            source="openai",
+                        )
+                    ]
+
+                with mock.patch("server.analyze_with_openai", side_effect=_mock_batch_ai):
+                    be_req = urllib.request.Request(
+                        f"{url}/api/ideas/batch-enrich",
+                        data=json.dumps({"provider": "openai"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    be_res = json.loads(urllib.request.urlopen(be_req).read().decode())
+
+                self.assertEqual(be_res["enriched"], 1)
+                self.assertEqual(len(be_res["errors"]), 1)
+                self.assertIn("rate limit", be_res["errors"][0])
+                with get_conn(db) as conn:
+                    enriched_row = conn.execute("SELECT analysis_source FROM ideas WHERE title = 'Enriched Offline One'").fetchone()
+                    still_offline = conn.execute("SELECT analysis_source FROM ideas WHERE title = 'Offline Two'").fetchone()
+                self.assertIsNotNone(enriched_row)
+                self.assertEqual(enriched_row["analysis_source"], "openai")
+                self.assertEqual(still_offline["analysis_source"], "offline")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_chunk_raw_dump_splits_ten_ideas_into_4_4_2(self):
+        self.assertEqual(chunk_raw_dump(""), [])
+        ten = "\n\n".join(f"build project idea number {i}" for i in range(1, 11))
+        chunks = chunk_raw_dump(ten, max_per_chunk=4)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual([len(split_raw_dump(c)) for c in chunks], [4, 4, 2])
+        three = "\n\n".join(f"small task {i}" for i in range(1, 4))
+        self.assertEqual([len(split_raw_dump(c)) for c in chunk_raw_dump(three, max_per_chunk=4)], [3])
+
+    def test_analyze_stream_ndjson_and_partial_failure_resilience(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = base / "ideas.db"
+            save_env_local(base, {"OPENAI_API_KEY": "sk-mock-stream-key-123456"})
+            init_db(db, seed_demo=False)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                ten_dump = "\n\n".join(f"build tiny utility number {i}" for i in range(1, 11))
+
+                # 1) Offline stream happy path (start -> 3 chunks -> done)
+                req_off = urllib.request.Request(
+                    f"{url}/api/analyze/stream",
+                    data=json.dumps({"raw_text": ten_dump, "provider": "offline", "max_per_chunk": 4}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_off) as resp:
+                    self.assertIn("application/x-ndjson", resp.headers.get("Content-Type", ""))
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-cache")
+                    body = resp.read().decode("utf-8")
+                events = [json.loads(ln) for ln in body.splitlines() if ln.strip()]
+                self.assertEqual(events[0]["event"], "start")
+                self.assertEqual(events[0]["total_chunks"], 3)
+                self.assertEqual(events[0]["provider"], "offline")
+                chunk_events = [e for e in events if e["event"] == "chunk"]
+                self.assertEqual([e["index"] for e in chunk_events], [0, 1, 2])
+                self.assertEqual([len(e["ideas"]) for e in chunk_events], [4, 4, 2])
+                self.assertEqual(events[-1]["event"], "done")
+                self.assertEqual(events[-1]["total_ideas"], 10)
+                self.assertEqual(events[-1]["errors"], [])
+
+                # 2) Failing middle chunk does NOT lose chunks 0 and 2
+                call_counter = {"n": 0}
+
+                def _mock_stream_openai(chunk_text, *args, **kwargs):
+                    # Verify SQLite is NOT locked during LLM HTTP call
+                    with get_conn(db) as c_check:
+                        c_check.execute("UPDATE settings SET value = value WHERE key = 'theme'")
+                    idx = call_counter["n"]
+                    call_counter["n"] += 1
+                    if idx == 1:
+                        raise RuntimeError("Simulated chunk timeout")
+                    return [
+                        normalize_idea_dict({"title": item, "original_text": item}, source="openai")
+                        for item in split_raw_dump(chunk_text)
+                    ]
+
+                with mock.patch("server.analyze_with_openai", side_effect=_mock_stream_openai):
+                    req_fail = urllib.request.Request(
+                        f"{url}/api/analyze/stream",
+                        data=json.dumps({"raw_text": ten_dump, "provider": "openai", "max_per_chunk": 4}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_fail) as resp:
+                        body2 = resp.read().decode("utf-8")
+
+                ev2 = [json.loads(ln) for ln in body2.splitlines() if ln.strip()]
+                self.assertEqual(ev2[0]["event"], "start")
+                self.assertEqual(ev2[0]["total_chunks"], 3)
+                good_chunks = [e for e in ev2 if e["event"] == "chunk"]
+                bad_chunks = [e for e in ev2 if e["event"] == "chunk_error"]
+                self.assertEqual([e["index"] for e in good_chunks], [0, 2])
+                self.assertEqual([len(e["ideas"]) for e in good_chunks], [4, 2])
+                self.assertEqual(len(bad_chunks), 1)
+                self.assertEqual(bad_chunks[0]["index"], 1)
+                self.assertIn("timeout", bad_chunks[0]["error"].lower())
+                self.assertEqual(ev2[-1]["event"], "done")
+                self.assertEqual(ev2[-1]["total_ideas"], 6)
+                self.assertEqual(ev2[-1]["provider_used"], "openai")
+                self.assertEqual(len(ev2[-1]["errors"]), 1)
+
+                # Audit log captured both stream runs
+                with get_conn(db) as conn:
+                    audits = conn.execute(
+                        "SELECT action, items_count, status FROM audit_log WHERE action = 'analyze_stream' ORDER BY id ASC"
+                    ).fetchall()
+                self.assertEqual(len(audits), 2)
+                self.assertEqual(audits[0]["items_count"], 10)
+                self.assertEqual(audits[1]["items_count"], 6)
+                self.assertEqual(audits[1]["status"], "ok")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_repo_status_plain_folder_and_real_git_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = base / "ideas.db"
+            init_db(db, seed_demo=False)
+
+            plain_dir = base / "plain_project"
+            plain_dir.mkdir()
+            (plain_dir / "README.md").write_text("# Plain\n", encoding="utf-8")
+            (plain_dir / "tests").mkdir()
+
+            missing_dir = base / "does_not_exist"
+
+            git_dir = base / "git_project"
+            git_dir.mkdir()
+            (git_dir / "README.md").write_text("# Git Repo\n", encoding="utf-8")
+
+            git_exe = _find_git_executable()
+            git_initialized = False
+            if git_exe:
+                try:
+                    env = {"GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "t@example.com",
+                           "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "t@example.com"}
+                    subprocess.run([git_exe, "-C", str(git_dir), "init"], check=True, capture_output=True, timeout=5)
+                    subprocess.run([git_exe, "-C", str(git_dir), "add", "README.md"], check=True, capture_output=True, timeout=5)
+                    subprocess.run(
+                        [git_exe, "-C", str(git_dir), "commit", "-m", "Initial roadmap commit"],
+                        check=True,
+                        capture_output=True,
+                        timeout=5,
+                        env=env,
+                    )
+                    (git_dir / "scratch.txt").write_text("untracked change\n", encoding="utf-8")
+                    git_initialized = True
+                except (subprocess.SubprocessError, OSError):
+                    git_initialized = False
+
+            with get_conn(db) as conn:
+                id_plain = insert_idea(conn, normalize_idea_dict({"title": "Plain Folder Idea"}), source="manual")
+                conn.execute("UPDATE ideas SET local_path = ? WHERE id = ?", (str(plain_dir), id_plain))
+                id_missing = insert_idea(conn, normalize_idea_dict({"title": "Missing Folder Idea"}), source="manual")
+                conn.execute("UPDATE ideas SET local_path = ? WHERE id = ?", (str(missing_dir), id_missing))
+                id_git = insert_idea(conn, normalize_idea_dict({"title": "Git Repo Idea"}), source="manual")
+                conn.execute("UPDATE ideas SET local_path = ? WHERE id = ?", (str(git_dir), id_git))
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                st_plain = json.loads(urllib.request.urlopen(f"{url}/api/ideas/{id_plain}/repo-status").read().decode())
+                self.assertTrue(st_plain["linked"])
+                self.assertTrue(st_plain["exists"])
+                self.assertEqual(st_plain["files"], 1)
+                self.assertEqual(st_plain["folders"], 1)
+                self.assertTrue(st_plain["has_readme"])
+                self.assertTrue(st_plain["has_tests"])
+                self.assertFalse(st_plain["git"]["is_repo"])
+
+                st_missing = json.loads(urllib.request.urlopen(f"{url}/api/ideas/{id_missing}/repo-status").read().decode())
+                self.assertTrue(st_missing["linked"])
+                self.assertFalse(st_missing["exists"])
+
+                st_git = json.loads(urllib.request.urlopen(f"{url}/api/ideas/{id_git}/repo-status").read().decode())
+                self.assertTrue(st_git["linked"])
+                self.assertTrue(st_git["exists"])
+                if git_initialized:
+                    self.assertTrue(st_git["git"]["is_repo"])
+                    self.assertTrue(st_git["git"]["branch"])
+                    self.assertGreaterEqual(st_git["git"]["dirty_count"], 1)
+                    self.assertEqual(len(st_git["git"]["commits"]), 1)
+                    commit = st_git["git"]["commits"][0]
+                    self.assertTrue(commit["hash"])
+                    self.assertTrue(commit["date"])
+                    self.assertEqual(commit["subject"], "Initial roadmap commit")
+                else:
+                    self.assertFalse(st_git["git"]["is_repo"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

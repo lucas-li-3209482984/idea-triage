@@ -38,6 +38,13 @@
     "system", "tool", "app", "project", "just", "also", "then", "mode",
   ]);
 
+  const WB_MODE_LABELS = {
+    compare: "Compare",
+    evaluate: "Critique",
+    synthesize_roadmap: "Synthesized Roadmap",
+    custom: "Custom Q&A",
+  };
+
   const state = {
     view: "explore", // explore | dump | workbench | skills | settings
     mode: "categories", // categories | cards | matrix | table
@@ -74,6 +81,8 @@
     showBlueprintEdit: false,
     bpEditDraft: null,
     lastFocusEl: null,
+    createLastFocusEl: null,
+    cmdLastFocusEl: null,
     dumpDraft: "",
     createDraftSkills: new Set(),
     batchBanner: null,
@@ -90,6 +99,11 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function safeUrl(url) {
+    const u = String(url ?? "").trim();
+    return /^https?:\/\//i.test(u) ? u : "";
   }
 
   function fmtInline(str) {
@@ -173,6 +187,11 @@
     if (src === "curated_seed") return `<span class="badge purple">Curated Roadmap</span>`;
     if (src === "manual") return `<span class="badge blue">Manual Entry</span>`;
     return `<span class="badge amber">Offline Estimate</span>`;
+  }
+
+  function catBadgeHtml(category) {
+    const col = CAT_COLORS[category] || "var(--color-primary)";
+    return `<span class="badge" title="${esc(category)}"><span class="dot" style="background:${col};"></span>${esc(category)}</span>`;
   }
 
   function applyTheme(theme) {
@@ -326,12 +345,10 @@
       sub.textContent = "Sorted, scored, and mapped with similar open-source projects, courses & step-by-step plans.";
       act.innerHTML = `
         <button class="ghost-btn" id="topWeeklyReviewBtn">Weekly Review (2 min)</button>
-        <button class="ghost-btn" id="topExportMd">Export Roadmap Book (.md)</button>
         <button class="ghost-btn" id="topNewIdeaBtn">+ New Idea</button>
         <button class="primary-btn green" id="topNewDump">+ Dump New Ideas</button>
       `;
       document.getElementById("topWeeklyReviewBtn").onclick = () => openWeeklyReviewModal();
-      document.getElementById("topExportMd").onclick = () => { window.location.href = "/api/export.md"; };
       document.getElementById("topNewIdeaBtn").onclick = () => openCreateIdeaModal();
       document.getElementById("topNewDump").onclick = () => switchView("dump");
       renderExplore();
@@ -430,7 +447,7 @@
             return `
               <div class="focus-card">
                 <div class="row-between">
-                  <span class="badge" style="color:${col};border:1px solid ${col}44;">${esc(idea.category)}</span>
+                  ${catBadgeHtml(idea.category)}
                   <span class="badge">${idea.progress.done}/${idea.progress.total} steps</span>
                 </div>
                 <strong style="font-size:14.5px;line-height:1.3;">${esc(idea.title)}</strong>
@@ -475,18 +492,18 @@
             <button class="chip-btn" id="hideGuideBtn">Hide guide</button>
           </div>
           <div class="guide-steps">
-            <div class="guide-step">
-              <div><span class="step-num">1</span><strong>Browse Your Organized Ideas</strong></div>
-              <div class="sub">Your brain dump is split, cleaned, scored honestly &amp; mapped below.</div>
-            </div>
-            <div class="guide-step">
-              <div><span class="step-num">2</span><strong>Click Any Card for the Full Roadmap</strong></div>
-              <div class="sub">Get the green <em>First 15 Min</em> action, 3 phases with checkboxes, GitHub repos &amp; courses.</div>
-            </div>
-            <div class="guide-step">
-              <div><span class="step-num">3</span><strong>Dump More Anytime</strong></div>
-              <div class="sub">Use <em>Brain Dump Inbox</em> (works offline immediately, or add GPT/Gemini key in Settings).</div>
-            </div>
+            <button type="button" class="guide-step" id="guideOpenFirstBtn">
+              <div><span class="step-num">1</span><strong>Open Any Roadmap</strong></div>
+              <div class="sub">Get the <em>First 15 Min</em> action, checkboxes, repos &amp; courses.</div>
+            </button>
+            <button type="button" class="guide-step" data-guide-go="dump">
+              <div><span class="step-num">2</span><strong>Dump Messy Ideas</strong></div>
+              <div class="sub">Paste raw notes in <em>Brain Dump Inbox</em> — works offline right away.</div>
+            </button>
+            <button type="button" class="guide-step" data-guide-go="settings">
+              <div><span class="step-num">3</span><strong>Connect AI &amp; Backups</strong></div>
+              <div class="sub">Optional GPT/Gemini key setup &amp; Markdown/JSON exports in <em>Settings</em>.</div>
+            </button>
           </div>
         </div>
       ` : ""}
@@ -565,6 +582,16 @@
         }
       };
     }
+    const gFirst = document.getElementById("guideOpenFirstBtn");
+    if (gFirst) {
+      gFirst.onclick = () => {
+        if (list.length) openRoadmapModal(list[0].id);
+        else document.getElementById("exploreContent")?.scrollIntoView({ behavior: "smooth" });
+      };
+    }
+    el.querySelectorAll("[data-guide-go]").forEach((btn) => {
+      btn.onclick = () => switchView(btn.dataset.guideGo);
+    });
 
     el.querySelectorAll("[data-focus-idea][data-focus-step]").forEach((cb) => {
       cb.onchange = async () => {
@@ -648,7 +675,7 @@
     return `
       <article class="card idea-card ${i.pinned ? "pinned" : ""}" data-open-idea="${i.id}" tabindex="0" role="button" aria-label="Open roadmap for ${esc(i.title)}">
         <div class="row-between">
-          <span class="badge" style="color:${col};background:var(--surface-2);border:1px solid ${col}44;" title="${esc(i.category)}">${esc(i.category)}</span>
+          ${catBadgeHtml(i.category)}
           <div class="btn-row" style="gap:5px;">
             ${i.pinned ? `<span class="badge green">★ Pinned</span>` : ""}
             <span class="badge">${esc(STATUS_LABELS[i.status] || i.status)}</span>
@@ -749,9 +776,9 @@
             </thead>
             <tbody>
               ${list.map((i) => `
-                <tr data-open-idea="${i.id}">
+                <tr data-open-idea="${i.id}" tabindex="0" role="button" aria-label="Open roadmap for ${esc(i.title)}">
                   <td><strong>${i.pinned ? "★ " : ""}${esc(i.title)}</strong><div class="sub">${esc(i.relevancy_verdict)}</div></td>
-                  <td><span class="badge">${esc(i.category)}</span></td>
+                  <td>${catBadgeHtml(i.category)}</td>
                   <td><strong style="color:${scoreColor(i.difficulty_score, true)}">${i.difficulty_score}/10</strong></td>
                   <td><strong style="color:${scoreColor(i.usefulness_score)}">${i.usefulness_score}/10</strong></td>
                   <td><strong style="color:${scoreColor(i.industry_relevancy_score)}">${i.industry_relevancy_score}/10</strong></td>
@@ -890,6 +917,7 @@
 
   /* ==================== CREATE NEW IDEA MODAL ==================== */
   function openCreateIdeaModal() {
+    state.createLastFocusEl = document.activeElement;
     state.createDraftSkills = new Set();
     renderCreateIdeaModal();
     document.getElementById("createIdeaModal").classList.remove("hidden");
@@ -899,6 +927,10 @@
 
   function closeCreateIdeaModal() {
     document.getElementById("createIdeaModal").classList.add("hidden");
+    if (state.createLastFocusEl && typeof state.createLastFocusEl.focus === "function") {
+      try { state.createLastFocusEl.focus(); } catch {}
+    }
+    state.createLastFocusEl = null;
   }
 
   function renderCreateIdeaModal() {
@@ -1114,7 +1146,7 @@
         idea.user_notes = flushVal;
         api(`/api/ideas/${flushId}`, { method: "PUT", body: JSON.stringify({ user_notes: flushVal }) })
           .then((res) => { replaceIdeaInState(res.idea); toast("Notes saved"); })
-          .catch(() => {});
+          .catch((err) => { toast("Failed to save notes: " + (err.message || "network error")); });
       }
     }
     modal.classList.add("hidden");
@@ -1366,6 +1398,7 @@
       </div>
     `;
     document.getElementById("bpFoot").innerHTML = `<button class="primary-btn" id="wrCloseBtn">Done Reviewing</button>`;
+    body.scrollTop = 0;
     document.getElementById("roadmapModal").classList.remove("hidden");
     document.getElementById("wrCloseBtn").onclick = () => {
       document.getElementById("bpReanalyzeBtn").classList.remove("hidden");
@@ -1390,7 +1423,17 @@
           toast(err.message);
         }
       };
-    });
+    }
+    const gFirst = document.getElementById("guideOpenFirstBtn");
+    if (gFirst) {
+      gFirst.onclick = () => {
+        if (list.length) openRoadmapModal(list[0].id);
+        else document.getElementById("exploreContent")?.scrollIntoView({ behavior: "smooth" });
+      };
+    }
+    el.querySelectorAll("[data-guide-go]").forEach((btn) => {
+      btn.onclick = () => switchView(btn.dataset.guideGo);
+    }););
     body.querySelectorAll("[data-wr-delete]").forEach((btn) => {
       btn.onclick = async () => {
         const iid = Number(btn.dataset.wrDelete);
@@ -1473,7 +1516,7 @@
               ${(ph.steps || []).map((st, si) => `
                 <div class="bp-edit-row">
                   <input class="input" data-ed-step-p="${pi}" data-ed-step-s="${si}" value="${esc(st.text)}" />
-                  <button class="icon-btn" type="button" data-del-step-p="${pi}" data-del-step-s="${si}" title="Delete step">✕</button>
+                  <button class="icon-btn" type="button" data-del-step-p="${pi}" data-del-step-s="${si}" aria-label="Delete step" title="Delete step">✕</button>
                 </div>
               `).join("")}
               <div class="bp-edit-row">
@@ -1490,7 +1533,7 @@
             ${d.similar_projects.map((sp, idx) => `
               <div class="bp-edit-row" style="justify-content:space-between;">
                 <span class="sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${esc(sp.name)}</strong> ${sp.url ? `(${esc(sp.url)})` : ""}</span>
-                <button class="icon-btn" type="button" data-del-sim="${idx}" title="Remove project">✕</button>
+                <button class="icon-btn" type="button" data-del-sim="${idx}" aria-label="Remove project" title="Remove project">✕</button>
               </div>
             `).join("")}
             <div class="stack mt-12" style="gap:6px;">
@@ -1506,7 +1549,7 @@
             ${d.learning_resources.map((lr, idx) => `
               <div class="bp-edit-row" style="justify-content:space-between;">
                 <span class="sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${esc(lr.title)}</strong> ${lr.url ? `(${esc(lr.url)})` : ""}</span>
-                <button class="icon-btn" type="button" data-del-res="${idx}" title="Remove resource">✕</button>
+                <button class="icon-btn" type="button" data-del-res="${idx}" aria-label="Remove resource" title="Remove resource">✕</button>
               </div>
             `).join("")}
             <div class="stack mt-12" style="gap:6px;">
@@ -1536,7 +1579,7 @@
 
     document.getElementById("bpTitle").textContent = idea.title;
     document.getElementById("bpMetaBadges").innerHTML = `
-      <span class="badge" style="color:${col};border:1px solid ${col}55;">${esc(idea.category)}</span>
+      ${catBadgeHtml(idea.category)}
       <span class="badge">${esc(idea.item_type)}</span>
       ${sourceBadge(idea.analysis_source)}
       <span class="badge">${idea.progress.done}/${idea.progress.total} steps (${idea.progress.pct}%)</span>
@@ -1545,11 +1588,11 @@
     const bpVariant = localStorage.getItem("iat_bp_variant") || "deep";
     const variantBarHtml = `
       <div class="bp-variant-bar">
-        <span class="sub" style="font-weight:700;text-transform:uppercase;letter-spacing:0.04em;font-size:11.5px;">Layout Variation</span>
+        <span class="sub" style="font-weight:700;text-transform:uppercase;letter-spacing:0.04em;font-size:11.5px;">Layout</span>
         <div class="btn-row" style="gap:5px;">
-          <button type="button" class="bp-var-btn ${bpVariant === "deep" ? "active" : ""}" data-bpv="deep">A · Atlas Deep</button>
-          <button type="button" class="bp-var-btn ${bpVariant === "action" ? "active" : ""}" data-bpv="action">B · Action Card (Anti-Overwhelm)</button>
-          <button type="button" class="bp-var-btn ${bpVariant === "split" ? "active" : ""}" data-bpv="split">C · Split Studio</button>
+          <button type="button" class="bp-var-btn ${bpVariant === "deep" ? "active" : ""}" data-bpv="deep">Full</button>
+          <button type="button" class="bp-var-btn ${bpVariant === "action" ? "active" : ""}" data-bpv="action">Focus</button>
+          <button type="button" class="bp-var-btn ${bpVariant === "split" ? "active" : ""}" data-bpv="split">Split</button>
         </div>
       </div>
     `;
@@ -1661,15 +1704,17 @@
         <div class="mb-16">
           <h3 style="margin:0 0 8px;font-size:15.5px;">Similar Public &amp; Open-Source Projects (Study Before Building)</h3>
           <div class="grid-2">
-            ${rm.similar_projects.map((sp) => `
+            ${rm.similar_projects.map((sp) => {
+              const safeHref = safeUrl(sp.url);
+              return `
               <div class="ref-card">
                 <div class="row-between">
-                  ${sp.url ? `<a href="${esc(sp.url)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(sp.name)} ↗</strong></a>` : `<strong>${fmtInline(sp.name)}</strong>`}
+                  ${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(sp.name)} ↗</strong></a>` : `<strong>${fmtInline(sp.name)}</strong>`}
                   <span class="badge green">${esc(sp.kind || "Open Source")}</span>
                 </div>
                 <div class="sub">${fmtInline(sp.takeaway || "")}</div>
-              </div>
-            `).join("")}
+              </div>`;
+            }).join("")}
           </div>
         </div>
       ` : ""}
@@ -1678,15 +1723,17 @@
         <div class="mb-16">
           <h3 style="margin:0 0 8px;font-size:15.5px;">Courses, MIT Guides &amp; Official Docs</h3>
           <div class="grid-2">
-            ${rm.learning_resources.map((lr) => `
+            ${rm.learning_resources.map((lr) => {
+              const safeHref = safeUrl(lr.url);
+              return `
               <div class="ref-card">
                 <div class="row-between">
-                  ${lr.url ? `<a href="${esc(lr.url)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(lr.title)} ↗</strong></a>` : `<strong>${fmtInline(lr.title)}</strong>`}
+                  ${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(lr.title)} ↗</strong></a>` : `<strong>${fmtInline(lr.title)}</strong>`}
                   <span class="badge blue">${esc(lr.provider || lr.kind || "Guide")}</span>
                 </div>
                 <div class="sub">${fmtInline(lr.why || "")}</div>
-              </div>
-            `).join("")}
+              </div>`;
+            }).join("")}
           </div>
         </div>
       ` : ""}
@@ -1763,16 +1810,18 @@
             </label>
           `).join("") : `<div class="sub">All steps completed — mark Done when ready!</div>`}
         </div>
-        ${topRef ? `
+        ${topRef ? (() => {
+          const safeHref = safeUrl(topRef.url);
+          return `
           <div class="ref-card mb-16">
             <span class="sub" style="font-weight:700;">TOP REFERENCE TO OPEN</span>
-            ${topRef.url ? `<a href="${esc(topRef.url)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(topRef.name || topRef.title)} ↗</strong></a>` : `<strong>${fmtInline(topRef.name || topRef.title)}</strong>`}
+            ${safeHref ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer"><strong>${fmtInline(topRef.name || topRef.title)} ↗</strong></a>` : `<strong>${fmtInline(topRef.name || topRef.title)}</strong>`}
             <div class="sub">${fmtInline(topRef.takeaway || topRef.why || "")}</div>
-          </div>
-        ` : ""}
+          </div>`;
+        })() : ""}
         ${notesHtml}
         <div class="mt-12">
-          <button type="button" class="ghost-btn" id="expandFromActionBtn">Switch to A · Atlas Deep for full research →</button>
+          <button type="button" class="ghost-btn" id="expandFromActionBtn">Switch to Full view for complete research →</button>
         </div>
       `;
     } else if (bpVariant === "split") {
@@ -2024,6 +2073,7 @@
 
     // Wire modal controls (sync Blueprint draft before any re-render so edits aren't lost!)
     document.getElementById("bpStatusSel").onchange = async (e) => {
+      if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
       const prevStatus = idea.status;
       const ok = await updateActiveIdea({ status: e.target.value });
       if (ok) toast(`Marked as ${STATUS_LABELS[e.target.value]}`);
@@ -2176,9 +2226,10 @@
       }
     }
 
-    // Wire roadmap step checkboxes (preserves scrollTop!)
+    // Wire roadmap step checkboxes (preserves scrollTop and unsaved Blueprint draft!)
     body.querySelectorAll("[data-step-id]").forEach((cb) => {
       cb.onchange = async () => {
+        if (state.showBlueprintEdit) syncBlueprintDraftFromDom(body);
         const ok = await updateActiveIdea({ toggle_step_id: cb.dataset.stepId, done: cb.checked });
         if (!ok) cb.checked = !cb.checked;
       };
@@ -2211,7 +2262,7 @@
         toast(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "✨ Re-Analyze with AI";
+        btn.textContent = "Re-Analyze with AI";
       }
     };
 
@@ -2489,6 +2540,32 @@
         seenRes.add(key);
       }
     }
+    const prevPhases = Array.isArray(pRm.phases) ? pRm.phases : (pRm.phases = []);
+    const seenStepTexts = new Set();
+    for (const ph of prevPhases) {
+      for (const st of ph.steps || []) {
+        seenStepTexts.add(String(st.text || "").trim().toLowerCase());
+      }
+    }
+    for (const ph of cRm.phases || []) {
+      const newSteps = (ph.steps || []).filter((st) => {
+        const txt = String(st.text || "").trim().toLowerCase();
+        if (!txt || seenStepTexts.has(txt)) return false;
+        seenStepTexts.add(txt);
+        return true;
+      });
+      if (newSteps.length) {
+        prevPhases.push({
+          ...JSON.parse(JSON.stringify(ph)),
+          phase_num: prevPhases.length + 1,
+          steps: newSteps.map((st, sIdx) => ({
+            ...st,
+            id: `m${prevPhases.length + 1}s${sIdx + 1}_${Date.now() % 10000}`,
+          })),
+        });
+      }
+    }
+    prevPhases.forEach((ph, i) => { ph.phase_num = i + 1; });
     ideas.splice(idx, 1);
   }
 
@@ -2706,8 +2783,11 @@
         state.streaming = false;
         renderStreamProgress();
         renderStagingArea();
-        btn.disabled = false;
-        btn.textContent = "Organize & Build Roadmaps →";
+        const liveBtn = document.getElementById("runAnalyzeBtn");
+        if (liveBtn) {
+          liveBtn.disabled = false;
+          liveBtn.textContent = "Organize & Build Roadmaps →";
+        }
       }
     };
 
@@ -2777,7 +2857,7 @@
                   <div class="btn-row" style="gap:5px;">
                     ${idx > 0 ? `<button class="chip-btn" data-st-merge="${idx}" title="Merge this card into the idea above it">Merge ↑</button>` : ""}
                     <button class="chip-btn ${idea._expanded ? "active" : ""}" data-st-expand="${idx}">${idea._expanded ? "Hide Details ▴" : "Edit Details ▾"}</button>
-                    <button class="icon-btn" data-st-drop="${idx}" title="Remove item">✕</button>
+                    <button class="icon-btn" data-st-drop="${idx}" aria-label="Remove staged idea" title="Remove item">✕</button>
                   </div>
                 </div>
                 <div class="btn-row mb-12">
@@ -2931,14 +3011,14 @@
         </div>
         <div>
           ${state.skills.map((sk) => `
-            <div class="skill-bar-row" data-jump-skill="${esc(sk.name)}">
+            <div class="skill-bar-row" data-jump-skill="${esc(sk.name)}" tabindex="0" role="button" aria-label="Filter ideas using ${esc(sk.name)}">
               <div>
                 <strong>${esc(sk.name)}</strong>
                 <div class="sub">Avg industry signal ${sk.avg_industry}/10 · ${sk.core_count} core</div>
               </div>
               <div>
                 <div class="meter-bar" style="height:10px;">
-                  <div class="meter-fill" style="width:${Math.round((sk.count / maxCnt) * 100)}%;background:linear-gradient(90deg,var(--accent),var(--purple));"></div>
+                  <div class="meter-fill" style="width:${Math.round((sk.count / maxCnt) * 100)}%;background:var(--color-primary);"></div>
                 </div>
                 <div class="sub" style="margin-top:4px;">${esc(sk.idea_titles.slice(0, 3).join(" · "))}${sk.idea_titles.length > 3 ? ` +${sk.idea_titles.length - 3} more` : ""}</div>
                 ${(sk.details || []).length ? `<div class="skill-detail-line" style="margin-top:2px;">${esc(sk.details.slice(0, 2).join(" · "))}</div>` : ""}
@@ -3053,7 +3133,7 @@
             <strong>OpenAI (GPT) API — Recommended Default</strong>
             <span class="badge ${a.openai_configured ? "green" : "amber"}" id="openAiConfigBadge">${a.openai_configured ? `Configured (${a.openai_masked})` : "Not Set"}</span>
           </div>
-          <p class="sub" style="margin:0;">Stored locally in gitignored <code>.env.local</code> on your PC only — never exported or logged.</p>
+          <p class="sub" style="margin:0;">Saved privately on this PC only — never exported or logged.</p>
           <div>
             <label class="sub">OpenAI API Key</label>
             <input class="input" type="password" id="inOpenAiKey" placeholder="${a.openai_configured ? "Leave blank to keep saved key" : "sk-..."}" />
@@ -3121,8 +3201,8 @@
           <strong>Export &amp; Restore Backups (API Keys Excluded)</strong>
           <p class="sub" style="margin:0;">Take your entire organized roadmap book anywhere as clean Markdown or JSON, or restore a previous backup.</p>
           <div class="btn-row">
-            <a class="primary-btn" href="/api/export.md" download="idea-atlas-roadmaps.md" style="text-decoration:none;">Download Roadmap Book (.md)</a>
-            <a class="ghost-btn" href="/api/export.json" download="idea-atlas-backup.json" style="text-decoration:none;">Download JSON Backup</a>
+            <a class="primary-btn" href="/api/export.md" download="idea-atlas-roadmaps.md">Download Roadmap Book (.md)</a>
+            <a class="ghost-btn" href="/api/export.json" download="idea-atlas-backup.json">Download JSON Backup</a>
             <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
           </div>
           <div class="sub" id="dbBackupsInfo">Checking local snapshots…</div>
@@ -3151,6 +3231,7 @@
           </tbody>
         </table>
       </div>
+      <p class="sub" style="margin:12px 2px 0;">API keys are saved privately in a gitignored <code>.env.local</code> file on this PC and excluded from all exports.</p>
     `;
 
     document.getElementById("saveOpenAiBtn").onclick = async () => {
@@ -3165,7 +3246,7 @@
         if (k) keyInp.value = "";
         syncSettingsProviderCardMeta("openai");
         setProviderBanner("openai", "ok", `Saved OpenAI config (${model} · ${baseUrl})`);
-        toast("OpenAI settings saved to .env.local");
+        toast("OpenAI settings saved");
       } catch (err) {
         setProviderBanner("openai", "err", err.message);
         toast(err.message);
@@ -3182,7 +3263,7 @@
         if (k) keyInp.value = "";
         syncSettingsProviderCardMeta("gemini");
         setProviderBanner("gemini", "ok", `Saved Gemini config (${model})`);
-        toast("Gemini settings saved to .env.local");
+        toast("Gemini settings saved");
       } catch (err) {
         setProviderBanner("gemini", "err", err.message);
         toast(err.message);
@@ -3193,7 +3274,7 @@
       try {
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify({ OPENAI_API_KEY: "__CLEAR__" }) });
         syncSettingsProviderCardMeta("openai");
-        setProviderBanner("openai", "ok", "Removed OpenAI key from .env.local");
+        setProviderBanner("openai", "ok", "Removed OpenAI key");
         toast("Removed OpenAI key");
       } catch (err) {
         setProviderBanner("openai", "err", err.message);
@@ -3205,7 +3286,7 @@
       try {
         state.settings = await api("/api/settings", { method: "PUT", body: JSON.stringify({ GEMINI_API_KEY: "__CLEAR__" }) });
         syncSettingsProviderCardMeta("gemini");
-        setProviderBanner("gemini", "ok", "Removed Gemini key from .env.local");
+        setProviderBanner("gemini", "ok", "Removed Gemini key");
         toast("Removed Gemini key");
       } catch (err) {
         setProviderBanner("gemini", "err", err.message);
@@ -3325,13 +3406,15 @@
           throw new Error("Backup JSON does not contain an 'ideas' array.");
         }
         const skipDuplicates = Boolean(document.getElementById("importSkipDupChk")?.checked);
+        const workbenchRuns = Array.isArray(parsed?.workbench_runs) ? parsed.workbench_runs : [];
         const res = await api("/api/import", {
           method: "POST",
-          body: JSON.stringify({ ideas: ideasList, skip_duplicates: skipDuplicates }),
+          body: JSON.stringify({ ideas: ideasList, workbench_runs: workbenchRuns, skip_duplicates: skipDuplicates }),
         });
+        const runMsg = res.runs_restored ? `, restored ${res.runs_restored} eval run(s)` : "";
         state.importBanner = {
           type: "ok",
-          text: `Imported ${res.imported} idea(s)` + (res.skipped ? ` (skipped ${res.skipped} duplicate title(s))` : "") + ".",
+          text: `Imported ${res.imported} idea(s)` + (res.skipped ? ` (skipped ${res.skipped} duplicate title(s))` : "") + runMsg + ".",
         };
         await loadBootstrap();
         renderSettings();
@@ -3446,6 +3529,7 @@
       { kind: "View", title: "AI API & Export", sub: "Keys, JSON/MD export, SQLite snapshots", run: () => switchView("settings") },
       { kind: "Action", title: "Create New Idea", sub: "Open structured entry modal", run: () => openCreateIdeaModal() },
       { kind: "Action", title: "Weekly Review (2 min)", sub: "Clear stale inbox & low-ROI parked ideas", run: () => openWeeklyReviewModal() },
+      { kind: "Action", title: "Export Roadmap Book (.md)", sub: "Download all ideas & roadmaps as Markdown", run: () => { window.location.href = "/api/export.md"; } },
       { kind: "Action", title: "Save SQLite Snapshot Backup", sub: "WAL-safe local backup in data/backups/", run: async () => {
         try {
           const res = await api("/api/backup", { method: "POST", body: "{}" });
@@ -3496,6 +3580,7 @@
     const m = document.getElementById("cmdPaletteModal");
     const inp = document.getElementById("cmdPaletteInput");
     if (!m || !inp) return;
+    state.cmdLastFocusEl = document.activeElement;
     inp.value = "";
     cmdActiveIndex = 0;
     cmdFilteredItems = getCommandItems("");
@@ -3507,14 +3592,68 @@
   function closeCmdPalette() {
     const m = document.getElementById("cmdPaletteModal");
     if (m) m.classList.add("hidden");
+    if (state.cmdLastFocusEl && typeof state.cmdLastFocusEl.focus === "function") {
+      try { state.cmdLastFocusEl.focus(); } catch {}
+    }
+    state.cmdLastFocusEl = null;
   }
 
   /* ==================== COMPARE & EVAL LAB (MULTI-IDEA LLM WORKBENCH) ==================== */
+  function wbModeLabel(mode) {
+    return WB_MODE_LABELS[mode] || mode;
+  }
+
+  function renderWorkbenchIdeaListHtml() {
+    const q = state.wbFilter.trim().toLowerCase();
+    const visibleIdeas = state.ideas.filter((i) =>
+      !q || i.title.toLowerCase().includes(q) || i.category.toLowerCase().includes(q)
+    );
+    return visibleIdeas.map((i) => {
+      const checked = state.wbSelectedIds.has(i.id);
+      const nCount = (state.ideaNotesCache[i.id]?.length ?? i.notes_count ?? 0);
+      return `
+        <label class="wb-idea-item ${checked ? "selected" : ""}">
+          <input type="checkbox" data-wb-pick="${i.id}" ${checked ? "checked" : ""} />
+          <div style="min-width:0;flex:1;">
+            <div class="wb-idea-title">${esc(i.title)}</div>
+            <div class="sub">${esc(i.category)} · Diff ${i.difficulty_score} · Val ${i.usefulness_score} · Ind ${i.industry_relevancy_score}${nCount ? ` · <strong>${nCount} note${nCount === 1 ? "" : "s"}</strong>` : ""}</div>
+          </div>
+        </label>
+      `;
+    }).join("") || `<div class="sub">No matching ideas.</div>`;
+  }
+
+  function updateWorkbenchSelectionDom() {
+    const el = document.getElementById("view-workbench");
+    if (!el) return;
+    const cntEl = document.getElementById("wbSelectedCount");
+    if (cntEl) cntEl.textContent = `1. Select Ideas to Read (${state.wbSelectedIds.size} selected)`;
+    const listEl = el.querySelector(".wb-idea-list");
+    if (!listEl) return;
+    const prevScroll = listEl.scrollTop;
+    listEl.innerHTML = renderWorkbenchIdeaListHtml();
+    listEl.scrollTop = prevScroll;
+    bindWorkbenchIdeaCheckboxes(listEl);
+  }
+
+  function bindWorkbenchIdeaCheckboxes(container) {
+    container.querySelectorAll("[data-wb-pick]").forEach((cb) => {
+      cb.onchange = () => {
+        const id = Number(cb.dataset.wbPick);
+        if (cb.checked) state.wbSelectedIds.add(id);
+        else state.wbSelectedIds.delete(id);
+        cb.closest(".wb-idea-item")?.classList.toggle("selected", cb.checked);
+        const cntEl = document.getElementById("wbSelectedCount");
+        if (cntEl) cntEl.textContent = `1. Select Ideas to Read (${state.wbSelectedIds.size} selected)`;
+      };
+    });
+  }
+
   function workbenchRunToMarkdown(run) {
     const r = run?.result || {};
     const lines = [
       `# ${r.headline || "Idea Atlas Evaluation"}`,
-      `_Mode: \`${run.mode}\` | Engine: \`${run.provider}${run.model ? ` / ${run.model}` : ""}\` | ${run.created_at || ""}_`,
+      `_Mode: ${wbModeLabel(run.mode)} | Engine: \`${run.provider}${run.model ? ` / ${run.model}` : ""}\` | ${run.created_at || ""}_`,
       "",
       r.executive_summary || "",
       "",
@@ -3562,18 +3701,14 @@
       if (!validIdSet.has(sid)) state.wbSelectedIds.delete(sid);
     }
     const prevListScroll = el.querySelector(".wb-idea-list")?.scrollTop || 0;
-    const q = state.wbFilter.trim().toLowerCase();
-    const visibleIdeas = state.ideas.filter((i) =>
-      !q || i.title.toLowerCase().includes(q) || i.category.toLowerCase().includes(q)
-    );
     const activeRun = state.wbActiveRun;
     const res = activeRun?.result || null;
 
     const modeMeta = [
-      { id: "compare", label: "Compare Head-to-Head", hint: "Scoreboard, trade-offs, best now vs long-term" },
-      { id: "evaluate", label: "Critique & Blind Spots", hint: "Blunt anti-sycophancy review: cut, merge, or build" },
-      { id: "synthesize_roadmap", label: "Synthesize Roadmap", hint: "Order selected ideas into one phased execution plan" },
-      { id: "custom", label: "Ask Anything", hint: "Ask any custom question across selected ideas & notes" },
+      { id: "compare", label: "Compare", hint: "Scoreboard, trade-offs, best now vs long-term" },
+      { id: "evaluate", label: "Critique", hint: "Blunt, honest review: cut, merge, or build" },
+      { id: "synthesize_roadmap", label: "Synthesized Roadmap", hint: "Order selected ideas into one phased execution plan" },
+      { id: "custom", label: "Custom Q&A", hint: "Ask any custom question across selected ideas & notes" },
     ];
 
     el.innerHTML = `
@@ -3582,7 +3717,7 @@
           <div class="card">
             <div class="row-between mb-12">
               <div>
-                <h3 style="margin:0;font-size:15.5px;">1. Select Ideas to Read (${state.wbSelectedIds.size} selected)</h3>
+                <h3 style="margin:0;font-size:15.5px;" id="wbSelectedCount">1. Select Ideas to Read (${state.wbSelectedIds.size} selected)</h3>
                 <div class="sub">The LLM reads titles, scores, rationales, skills, summary notes, and every timestamped research note.</div>
               </div>
               <div class="btn-row" style="gap:6px;">
@@ -3594,19 +3729,7 @@
             </div>
             <input class="input mb-12" id="wbFilterInput" value="${esc(state.wbFilter)}" placeholder="Filter ideas by title or category…" />
             <div class="wb-idea-list">
-              ${visibleIdeas.map((i) => {
-                const checked = state.wbSelectedIds.has(i.id);
-                const nCount = (state.ideaNotesCache[i.id]?.length ?? i.notes_count ?? 0);
-                return `
-                  <label class="wb-idea-item ${checked ? "selected" : ""}">
-                    <input type="checkbox" data-wb-pick="${i.id}" ${checked ? "checked" : ""} />
-                    <div style="min-width:0;flex:1;">
-                      <div class="wb-idea-title">${esc(i.title)}</div>
-                      <div class="sub">${esc(i.category)} · Diff ${i.difficulty_score} · Val ${i.usefulness_score} · Ind ${i.industry_relevancy_score}${nCount ? ` · <strong>${nCount} note${nCount === 1 ? "" : "s"}</strong>` : ""}</div>
-                    </div>
-                  </label>
-                `;
-              }).join("") || `<div class="sub">No matching ideas.</div>`}
+              ${renderWorkbenchIdeaListHtml()}
             </div>
           </div>
 
@@ -3645,7 +3768,7 @@
             <div class="card wb-result-card">
               <div class="row-between mb-12" style="flex-wrap:wrap;gap:8px;">
                 <div class="btn-row" style="gap:6px;">
-                  <span class="badge blue">${esc(activeRun.mode.replace("_", " "))}</span>
+                  <span class="badge blue">${esc(wbModeLabel(activeRun.mode))}</span>
                   ${sourceBadge(activeRun.provider)}
                   <span class="sub mono-meta">${esc(activeRun.created_at || "")}</span>
                 </div>
@@ -3772,7 +3895,7 @@
             <div class="card empty-state-card">
               <div class="eyebrow-label">Ready</div>
               <h3 style="margin:6px 0;">Select ideas or paste notes on the left</h3>
-              <p class="sub" style="max-width:460px;margin:0 auto;">Compare projects head-to-head, stress-test assumptions with anti-sycophancy critique, or combine several notes into one sequenced roadmap. Works offline immediately or with your OpenAI / Gemini key.</p>
+              <p class="sub" style="max-width:460px;margin:0 auto;">Compare projects head-to-head, stress-test assumptions with honest critique, or combine several notes into one sequenced roadmap. Works offline immediately or with your OpenAI / Gemini key.</p>
             </div>
           `}
 
@@ -3785,8 +3908,8 @@
                 ${state.workbenchRuns.map((run) => `
                   <div class="wb-history-row ${activeRun?.id === run.id ? "active" : ""}">
                     <button type="button" class="wb-history-open" data-wb-open="${run.id}">
-                      <strong>${esc(run.result?.headline || run.mode)}</strong>
-                      <span class="sub">${esc(run.mode.replace("_", " "))} · ${esc(run.provider)} · ${(run.idea_ids || []).length} idea(s) · ${esc(run.created_at)}</span>
+                      <strong>${esc(run.result?.headline || wbModeLabel(run.mode))}</strong>
+                      <span class="sub">${esc(wbModeLabel(run.mode))} · ${esc(run.provider)} · ${(run.idea_ids || []).length} idea(s) · ${esc(run.created_at)}</span>
                     </button>
                     <button type="button" class="icon-btn" data-wb-del="${run.id}" aria-label="Delete run" title="Delete saved run">✕</button>
                   </div>
@@ -3798,39 +3921,32 @@
       </div>
     `;
 
-    // Wire selector controls
+    // Wire selector controls (partial DOM updates prevent flicker & preserve result card)
     const wbListEl = el.querySelector(".wb-idea-list");
-    if (wbListEl && prevListScroll > 0) wbListEl.scrollTop = prevListScroll;
+    if (wbListEl) {
+      if (prevListScroll > 0) wbListEl.scrollTop = prevListScroll;
+      bindWorkbenchIdeaCheckboxes(wbListEl);
+    }
     document.getElementById("wbFilterInput").oninput = (e) => {
       state.wbFilter = e.target.value;
-      renderWorkbench();
-      const inp = document.getElementById("wbFilterInput");
-      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      updateWorkbenchSelectionDom();
     };
-    el.querySelectorAll("[data-wb-pick]").forEach((cb) => {
-      cb.onchange = () => {
-        const id = Number(cb.dataset.wbPick);
-        if (cb.checked) state.wbSelectedIds.add(id);
-        else state.wbSelectedIds.delete(id);
-        renderWorkbench();
-      };
-    });
     document.getElementById("wbPickFocus").onclick = () => {
       state.wbSelectedIds = new Set(state.ideas.filter((i) => i.status === "in_progress" || i.status === "next_up" || i.pinned).map((i) => i.id));
-      renderWorkbench();
+      updateWorkbenchSelectionDom();
     };
     document.getElementById("wbPickTop5").onclick = () => {
       const top = [...state.ideas].sort((a, b) => b.roi_score - a.roi_score).slice(0, 5);
       state.wbSelectedIds = new Set(top.map((i) => i.id));
-      renderWorkbench();
+      updateWorkbenchSelectionDom();
     };
     document.getElementById("wbPickAll").onclick = () => {
       state.wbSelectedIds = new Set(state.ideas.map((i) => i.id));
-      renderWorkbench();
+      updateWorkbenchSelectionDom();
     };
     document.getElementById("wbPickClear").onclick = () => {
       state.wbSelectedIds.clear();
-      renderWorkbench();
+      updateWorkbenchSelectionDom();
     };
     el.querySelectorAll("[data-wb-mode]").forEach((btn) => {
       btn.onclick = () => {
@@ -4021,18 +4137,27 @@
       const anyModalOpen = !document.getElementById("cmdPaletteModal")?.classList.contains("hidden")
         || !document.getElementById("roadmapModal")?.classList.contains("hidden")
         || !document.getElementById("createIdeaModal")?.classList.contains("hidden");
-      if (e.key === "/" && !anyModalOpen && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+      if (e.key === "/" && state.view === "explore" && !anyModalOpen && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
         const s = document.getElementById("searchInput");
         if (s) { e.preventDefault(); s.focus(); }
       }
     });
-    // Keyboard Enter/Space activation for .idea-card tiles
+    // Keyboard Enter/Space activation for .idea-card, tr[data-open-idea], and .skill-bar-row tiles
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
-      const card = e.target?.closest?.(".idea-card[data-open-idea]");
-      if (card && e.target === card) {
+      const openTarget = e.target?.closest?.(".idea-card[data-open-idea], tr[data-open-idea]");
+      if (openTarget && e.target === openTarget) {
         e.preventDefault();
-        openRoadmapModal(Number(card.dataset.openIdea));
+        openRoadmapModal(Number(openTarget.dataset.openIdea));
+        return;
+      }
+      const skillRow = e.target?.closest?.(".skill-bar-row[data-jump-skill]");
+      if (skillRow && e.target === skillRow) {
+        e.preventDefault();
+        state.filterSkill = skillRow.dataset.jumpSkill;
+        state.filterCat = "all";
+        state.filterStatus = "all";
+        switchView("explore");
       }
     });
   }

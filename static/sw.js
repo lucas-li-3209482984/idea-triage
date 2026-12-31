@@ -1,7 +1,7 @@
 /* Minimal offline-friendly PWA service worker for Idea Atlas.
  * Network-first for shell code so edits appear right away; never caches /api/*.
  */
-const CACHE_NAME = "iat-shell-v4";
+const CACHE_NAME = "iat-shell-v5";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -40,6 +40,10 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req).then((r) => r || caches.match("/index.html")))
+      .catch(() => caches.match(req).then((r) => {
+        if (r) return r;
+        if (req.mode === "navigate") return caches.match("/index.html");
+        return Response.error();
+      }))
   );
 });

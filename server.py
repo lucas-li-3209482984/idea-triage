@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 import traceback
-from datetime import date, datetime
+import uuid
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from analyzer import (
     run_workbench_offline,
     save_env_local,
     test_provider_connection,
+    validate_base_url,
 )
 from app_db import (
     DEFAULT_DB_PATH,
@@ -49,6 +51,7 @@ from app_db import (
     get_all_note_counts,
     get_conn,
     get_notes_for_idea,
+    get_notes_grouped_by_idea,
     init_db,
     insert_idea,
     list_workbench_runs,
@@ -59,17 +62,86 @@ from app_db import (
 from seed_data import CANONICAL_SKILLS, CATEGORIES, RAW_SAMPLE_DUMP
 
 VALID_STATUSES = ("inbox", "next_up", "in_progress", "parked", "done")
+MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+_LOCALHOST_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 class BadRequestError(ValueError):
     """Raised on malformed JSON bodies or invalid path parameters (returns HTTP 400)."""
 
 
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return val != 0
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off", ""):
+        return False
+    return default
+
+
+def _split_host_port(netloc: str, default_port: int | None = None) -> tuple[str, int | None]:
+    raw = str(netloc or "").strip()
+    if not raw:
+        return "", default_port
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return "", None
+        host = raw[1:end].lower()
+        rest = raw[end + 1 :]
+        if not rest:
+            return host, default_port
+        if rest.startswith(":"):
+            try:
+                return host, int(rest[1:])
+            except ValueError:
+                return "", None
+        return "", None
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        try:
+            return host_part.lower(), int(port_part)
+        except ValueError:
+            return "", None
+    return raw.lower(), default_port
+
+
+def _check_localhost_request(headers: Any) -> str | None:
+    """Return error string if a mutating request has a non-localhost Host or cross-origin Origin."""
+    host_hdr = str(headers.get("Host") or "").strip()
+    if not host_hdr:
+        return "Missing Host header."
+    req_host, req_port = _split_host_port(host_hdr, default_port=80)
+    if req_host not in _LOCALHOST_HOSTS or req_port is None:
+        return "Forbidden: non-localhost Host header."
+    origin_hdr = headers.get("Origin")
+    if origin_hdr is not None and str(origin_hdr).strip() != "":
+        parsed = urlparse(str(origin_hdr).strip())
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return "Forbidden: invalid Origin scheme."
+        default_p = 443 if scheme == "https" else 80
+        orig_host, orig_port = _split_host_port(parsed.netloc, default_port=default_p)
+        if orig_host not in _LOCALHOST_HOSTS or orig_port is None:
+            return "Forbidden: cross-origin request rejected."
+        if orig_host != req_host or orig_port != req_port:
+            return "Forbidden: cross-origin request rejected."
+    return None
+
+
 def _create_sqlite_backup(db_path: Path, prefix: str = "ideas", keep: int = 12) -> dict[str, Any]:
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"{prefix}-{ts}.db"
+    if dest.exists():
+        dest = backup_dir / f"{prefix}-{ts}-{uuid.uuid4().hex[:4]}.db"
     src_conn = sqlite3.connect(str(db_path))
     dst_conn = sqlite3.connect(str(dest))
     try:
@@ -413,9 +485,15 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     raise ValueError
             except ValueError:
                 raise BadRequestError("Invalid Content-Length header.") from None
+            if length > MAX_JSON_BODY_BYTES:
+                raise BadRequestError(f"Request body exceeds maximum size ({MAX_JSON_BODY_BYTES} bytes).")
             if length == 0:
                 return {}
-            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            raw_bytes = self.rfile.read(length)
+            try:
+                body = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise BadRequestError("Request body must be valid UTF-8.") from None
             if not body.strip():
                 return {}
             try:
@@ -426,17 +504,28 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                 raise BadRequestError("JSON request body must be an object.")
             return data
 
+        def _guard_mutating_origin(self) -> bool:
+            err = _check_localhost_request(self.headers)
+            if err:
+                self._send_json({"error": err}, 403)
+                return False
+            return True
+
         def _serve_static(self, path: str) -> None:
             rel = path.lstrip("/")
             if not rel or rel == "/":
                 rel = "index.html"
-            target = (STATIC_DIR / rel).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+            static_root = STATIC_DIR.resolve()
+            target = (static_root / rel).resolve()
+            if not target.is_relative_to(static_root):
+                self._send_json({"error": "Asset not found"}, 404)
+                return
+            if not target.is_file():
                 # Return real 404 for missing static assets with extensions so SW never caches HTML as 200
                 if Path(rel).suffix:
                     self._send_json({"error": "Asset not found"}, 404)
                     return
-                target = (STATIC_DIR / "index.html").resolve()
+                target = (static_root / "index.html").resolve()
                 if not target.is_file():
                     self._send_json({"error": "Not found"}, 404)
                     return
@@ -484,11 +573,36 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     except OSError as exc:
                         self._send_json({"linked": True, "path": str(p), "exists": False, "message": f"Cannot read folder: {exc}"})
                         return
-                    file_count = sum(1 for e in entries if e.is_file())
-                    dir_count = sum(1 for e in entries if e.is_dir())
-                    has_readme = any(e.name.lower().startswith("readme") for e in entries)
-                    has_tests = any("test" in e.name.lower() for e in entries)
-                    latest_mtime = max((e.stat().st_mtime for e in entries), default=p.stat().st_mtime)
+                    file_count = 0
+                    dir_count = 0
+                    has_readme = False
+                    has_tests = False
+                    latest_mtime = p.stat().st_mtime
+                    for e in entries:
+                        low = e.name.lower()
+                        if low.startswith("readme"):
+                            has_readme = True
+                        if "test" in low:
+                            has_tests = True
+                        try:
+                            st = e.lstat()
+                            if e.is_symlink():
+                                try:
+                                    target_st = e.stat()
+                                    if target_st.st_mtime > latest_mtime:
+                                        latest_mtime = target_st.st_mtime
+                                except OSError:
+                                    if st.st_mtime > latest_mtime:
+                                        latest_mtime = st.st_mtime
+                                    continue
+                            if e.is_file():
+                                file_count += 1
+                            elif e.is_dir():
+                                dir_count += 1
+                            if st.st_mtime > latest_mtime:
+                                latest_mtime = st.st_mtime
+                        except OSError:
+                            continue
                     git_info = _inspect_git_repo(p)
                     self._send_json(
                         {
@@ -588,7 +702,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                     if path == "/api/export.json":
                         rows = conn.execute("SELECT * FROM ideas ORDER BY id ASC").fetchall()
-                        ideas = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
+                        notes_by_idea = get_notes_grouped_by_idea(conn)
+                        ideas = [serialize_idea(r, notes=notes_by_idea.get(int(r["id"]), [])) for r in rows]
                         runs = list_workbench_runs(conn, limit=None)
                         # Explicitly exclude any API keys from backups!
                         payload = {
@@ -607,7 +722,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                     if path == "/api/export.md":
                         rows = conn.execute("SELECT * FROM ideas ORDER BY pinned DESC, id ASC").fetchall()
-                        ideas = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
+                        notes_by_idea = get_notes_grouped_by_idea(conn)
+                        ideas = [serialize_idea(r, notes=notes_by_idea.get(int(r["id"]), [])) for r in rows]
                         md = export_markdown(ideas)
                         self._send_text(md, content_type="text/markdown; charset=utf-8", filename="idea-atlas-roadmaps.md")
                         return
@@ -620,6 +736,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_POST(self) -> None:
+            if not self._guard_mutating_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
                 body = self._read_json()
@@ -746,7 +864,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     with get_conn(db_path) as conn:
                         settings = _get_settings(conn, base_dir)
                     req_provider = str(body.get("provider", "auto"))
-                    save_now = bool(body.get("save_immediately", False))
+                    save_now = _parse_bool(body.get("save_immediately", False))
 
                     # Run network/LLM analysis OUTSIDE any SQLite transaction
                     try:
@@ -805,7 +923,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                             status = str(item.get("status") or "inbox")
                             if status not in VALID_STATUSES:
                                 status = "inbox"
-                            pinned = 1 if item.get("pinned") else 0
+                            pinned = 1 if _parse_bool(item.get("pinned")) else 0
                             iid = insert_idea(conn, norm, dump_id=dump_id, source=norm["analysis_source"], status=status, pinned=pinned)
                             row = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
                             created.append(serialize_idea(row))
@@ -817,14 +935,14 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                 if path == "/api/import":
                     raw_ideas = body.get("ideas")
-                    skip_duplicates = bool(body.get("skip_duplicates", True))
+                    skip_duplicates = _parse_bool(body.get("skip_duplicates", True), default=True)
                     if not isinstance(raw_ideas, list) or not raw_ideas:
                         self._send_json({"error": "Backup JSON must contain a non-empty 'ideas' list."}, 400)
                         return
                     with get_conn(db_path) as conn:
-                        existing_titles = {
-                            str(r["title"]).strip().lower()
-                            for r in conn.execute("SELECT title FROM ideas").fetchall()
+                        existing_by_title = {
+                            str(r["title"]).strip().lower(): int(r["id"])
+                            for r in conn.execute("SELECT id, title FROM ideas").fetchall()
                         }
                         cur = conn.execute(
                             "INSERT INTO dumps (raw_text, provider_used, ideas_count) VALUES (?, 'json_import', 0)",
@@ -833,19 +951,27 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         dump_id = cur.lastrowid
                         imported: list[dict[str, Any]] = []
                         skipped = 0
+                        id_map: dict[int, int] = {}
                         for item in raw_ideas:
                             if not isinstance(item, dict):
                                 continue
+                            raw_old_id = item.get("id")
+                            try:
+                                old_id = int(raw_old_id) if raw_old_id is not None else None
+                            except (TypeError, ValueError):
+                                old_id = None
                             norm = normalize_idea_dict(item, source=str(item.get("analysis_source") or "offline"))
                             title_key = norm["title"].strip().lower()
-                            if skip_duplicates and title_key in existing_titles:
+                            if skip_duplicates and title_key in existing_by_title:
+                                if old_id is not None:
+                                    id_map[old_id] = existing_by_title[title_key]
                                 skipped += 1
                                 continue
                             norm["user_notes"] = str(item.get("user_notes") or "")
                             status = str(item.get("status") or "inbox").strip()
                             if status not in VALID_STATUSES:
                                 status = "inbox"
-                            pinned = 1 if item.get("pinned") else 0
+                            pinned = 1 if _parse_bool(item.get("pinned")) else 0
                             iid = insert_idea(
                                 conn,
                                 norm,
@@ -857,6 +983,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                                 created_at=str(item.get("created_at") or "") or None,
                                 updated_at=str(item.get("updated_at") or "") or None,
                             )
+                            if old_id is not None:
+                                id_map[old_id] = iid
                             # Restore attached timestamped notes in chronological order
                             raw_notes = item.get("notes") or []
                             if isinstance(raw_notes, list):
@@ -869,40 +997,77 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                                             "INSERT INTO idea_notes (idea_id, note_type, content, created_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))",
                                             (iid, nt, str(n["content"]).strip()[:4000], str(n.get("created_at") or "") or None),
                                         )
-                            existing_titles.add(title_key)
+                            existing_by_title[title_key] = iid
                             row = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
                             imported.append(serialize_idea(row, notes_count=len(get_notes_for_idea(conn, iid))))
-                        # Restore workbench runs if present (skip duplicates by created_at + mode + headline)
+                        # Restore workbench runs with remapped idea_ids and reliable deduplication
                         restored_runs = 0
                         raw_runs = body.get("workbench_runs") or []
                         if isinstance(raw_runs, list):
-                            existing_run_keys = {
-                                (r["created_at"], r["mode"], str(r["prompt"] or ""))
-                                for r in conn.execute("SELECT created_at, mode, prompt FROM workbench_runs").fetchall()
-                            }
+                            existing_run_keys: set[tuple[str, str, str, str]] = set()
+                            existing_no_ts_keys: set[tuple[str, str, str]] = set()
+                            for r in conn.execute("SELECT created_at, mode, prompt, result_json FROM workbench_runs").fetchall():
+                                try:
+                                    r_res = json.loads(r["result_json"] or "{}")
+                                    r_hl = str(r_res.get("headline") or "").strip() if isinstance(r_res, dict) else ""
+                                except (TypeError, ValueError):
+                                    r_hl = ""
+                                r_ts = str(r["created_at"] or "").strip()
+                                r_mode = str(r["mode"] or "compare")
+                                r_prompt = str(r["prompt"] or "")[:2000]
+                                existing_run_keys.add((r_ts, r_mode, r_prompt, r_hl))
+                                existing_no_ts_keys.add((r_mode, r_prompt, r_hl))
+                            fallback_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                             for rr in reversed(raw_runs):
                                 if not isinstance(rr, dict) or not isinstance(rr.get("result"), dict):
                                     continue
-                                rkey = (str(rr.get("created_at") or ""), str(rr.get("mode") or "compare"), str(rr.get("prompt") or ""))
-                                if rkey in existing_run_keys:
-                                    continue
+                                r_mode = str(rr.get("mode") or "compare").strip()
+                                if r_mode not in VALID_WORKBENCH_MODES:
+                                    r_mode = "compare"
+                                r_prompt = str(rr.get("prompt") or "")[:2000]
+                                r_hl = str(rr["result"].get("headline") or "").strip()
+                                raw_ts = str(rr.get("created_at") or "").strip()
+                                if raw_ts:
+                                    rkey = (raw_ts, r_mode, r_prompt, r_hl)
+                                    if rkey in existing_run_keys:
+                                        continue
+                                    store_ts = raw_ts
+                                else:
+                                    no_ts_key = (r_mode, r_prompt, r_hl)
+                                    if no_ts_key in existing_no_ts_keys:
+                                        continue
+                                    store_ts = fallback_ts
+                                    rkey = (store_ts, r_mode, r_prompt, r_hl)
+
+                                remapped_ids: list[int] = []
+                                for orig_iid in (rr.get("idea_ids") or []):
+                                    try:
+                                        oi = int(orig_iid)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if oi in id_map:
+                                        mapped = id_map[oi]
+                                        if mapped not in remapped_ids:
+                                            remapped_ids.append(mapped)
+
                                 conn.execute(
                                     """
                                     INSERT INTO workbench_runs (mode, prompt, extra_notes, idea_ids_json, provider, model, result_json, created_at)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                                     """,
                                     (
-                                        rkey[1] if rkey[1] in VALID_WORKBENCH_MODES else "compare",
-                                        rkey[2][:2000],
+                                        r_mode,
+                                        r_prompt,
                                         str(rr.get("extra_notes") or "")[:6000],
-                                        json.dumps(rr.get("idea_ids") or []),
+                                        json.dumps(remapped_ids),
                                         str(rr.get("provider") or "offline"),
                                         str(rr.get("model") or ""),
                                         json.dumps(rr["result"], ensure_ascii=False),
-                                        rkey[0] or None,
+                                        store_ts,
                                     ),
                                 )
                                 existing_run_keys.add(rkey)
+                                existing_no_ts_keys.add((r_mode, r_prompt, r_hl))
                                 restored_runs += 1
                         conn.execute("UPDATE dumps SET ideas_count = ? WHERE id = ?", (len(imported), dump_id))
                         _record_audit(conn, "import_backup", "json_import", "", len(imported), 0, status="ok")
@@ -1151,7 +1316,10 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         ).fetchall()
                         targets = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
 
-                    req_provider = str(body.get("provider", settings["preferred_provider"]))
+                    req_provider = str(body.get("provider", settings["preferred_provider"])).strip().lower()
+                    if req_provider not in ("openai", "gemini"):
+                        self._send_json({"error": "batch-enrich supports 'openai' or 'gemini' only."}, 400)
+                        return
                     if req_provider == "openai" and not cfg["openai_key"]:
                         self._send_json({"error": "Configure your OpenAI key in Settings first."}, 400)
                         return
@@ -1204,13 +1372,30 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                 if path == "/api/settings/test-key":
                     cfg = load_api_config(base_dir)
-                    provider = str(body.get("provider", "openai")).lower()
+                    provider = str(body.get("provider", "openai")).strip().lower()
+                    if provider not in ("openai", "gemini"):
+                        self._send_json({"error": f"Unsupported provider: {provider!r}"}, 400)
+                        return
                     key = str(body.get("api_key") or "").strip()
                     # Network call OUTSIDE SQLite lock
                     if provider == "openai":
-                        key = key or cfg["openai_key"]
+                        raw_base = str(body.get("base_url") or cfg["openai_base_url"]).strip()
+                        try:
+                            base_url = validate_base_url(raw_base)
+                        except ValueError as exc:
+                            self._send_json({"error": str(exc)}, 400)
+                            return
+                        saved_base = cfg["openai_base_url"].rstrip("/")
+                        if not key:
+                            if base_url == saved_base:
+                                key = cfg["openai_key"]
+                            else:
+                                self._send_json(
+                                    {"error": "Explicit api_key is required when testing a custom base_url."},
+                                    400,
+                                )
+                                return
                         model = str(body.get("model") or cfg["openai_model"])
-                        base_url = str(body.get("base_url") or cfg["openai_base_url"])
                         res = test_provider_connection("openai", key, model, base_url)
                     else:
                         key = key or cfg["gemini_key"]
@@ -1238,6 +1423,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_PUT(self) -> None:
+            if not self._guard_mutating_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
                 body = self._read_json()
@@ -1257,7 +1444,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                             if env_k in body:
                                 env_updates[env_k] = body[env_k]
                         if env_updates:
-                            save_env_local(base_dir, env_updates)
+                            try:
+                                save_env_local(base_dir, env_updates)
+                            except ValueError as exc:
+                                self._send_json({"error": str(exc)}, 400)
+                                return
                         self._send_json(_get_settings(conn, base_dir))
                         return
 
@@ -1333,7 +1524,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         status = str(body.get("status", existing["status"])).strip()
                         if status not in VALID_STATUSES:
                             status = existing["status"]
-                        pinned = 1 if body.get("pinned", existing["pinned"]) else 0
+                        pinned = 1 if _parse_bool(body.get("pinned", existing["pinned"])) else 0
                         notes = str(body.get("user_notes", existing["user_notes"] or ""))
                         local_path = str(body.get("local_path", existing.get("local_path") or "")).strip()[:400]
 
@@ -1382,6 +1573,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_DELETE(self) -> None:
+            if not self._guard_mutating_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
                 if path.startswith("/api/notes/"):
@@ -1392,7 +1585,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     nid = _parse_idea_id(parts[2])
                     with get_conn(db_path) as conn:
                         deleted = delete_idea_note(conn, nid)
-                    self._send_json({"deleted": bool(deleted)})
+                    self._send_json({"deleted": bool(deleted)}, 200 if deleted else 404)
                     return
                 if path.startswith("/api/workbench/runs/"):
                     parts = path.strip("/").split("/")
@@ -1402,7 +1595,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     rid = _parse_idea_id(parts[3])
                     with get_conn(db_path) as conn:
                         deleted = delete_workbench_run(conn, rid)
-                    self._send_json({"deleted": bool(deleted)})
+                    self._send_json({"deleted": bool(deleted)}, 200 if deleted else 404)
                     return
                 if path.startswith("/api/ideas/"):
                     parts = path.strip("/").split("/")

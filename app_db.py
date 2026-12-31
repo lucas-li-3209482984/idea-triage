@@ -19,8 +19,9 @@ _CANONICAL_SKILL_SET = set(CANONICAL_SKILLS)
 @contextlib.contextmanager
 def get_conn(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
     try:
@@ -232,13 +233,37 @@ def insert_idea(
     return int(cur.lastrowid)
 
 
+def _safe_url(url: str) -> str:
+    u = str(url or "").strip()
+    if u.lower().startswith(("https://", "http://")):
+        return u
+    return ""
+
+
+def _md_link_url(url: str) -> str:
+    safe = _safe_url(url)
+    if not safe:
+        return ""
+    return safe.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+
+
 def serialize_idea(
     row: sqlite3.Row,
     notes_count: int = 0,
     notes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    roadmap = json.loads(row["roadmap_json"] or "{}")
-    skills = json.loads(row["skills_json"] or "[]")
+    try:
+        roadmap = json.loads(row["roadmap_json"] or "{}")
+    except (TypeError, ValueError):
+        roadmap = {}
+    if not isinstance(roadmap, dict):
+        roadmap = {}
+    try:
+        skills = json.loads(row["skills_json"] or "[]")
+    except (TypeError, ValueError):
+        skills = []
+    if not isinstance(skills, list):
+        skills = []
     total_steps = 0
     done_steps = 0
     for ph in roadmap.get("phases") or []:
@@ -304,6 +329,16 @@ def get_notes_for_idea(conn: sqlite3.Connection, idea_id: int) -> list[dict[str,
         (int(idea_id),),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def get_notes_grouped_by_idea(conn: sqlite3.Connection) -> dict[int, list[dict[str, Any]]]:
+    rows = conn.execute(
+        "SELECT id, idea_id, note_type, content, created_at FROM idea_notes ORDER BY id DESC"
+    ).fetchall()
+    grouped: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        grouped[int(r["idea_id"])].append(dict(r))
+    return grouped
 
 
 def add_idea_note(
@@ -571,12 +606,14 @@ def export_markdown(ideas: list[dict[str, Any]]) -> str:
             if rm.get("similar_projects"):
                 lines.append("\n**Similar Public Projects:**")
                 for sp in rm["similar_projects"]:
-                    link = f"[{sp['name']}]({sp['url']})" if sp.get("url") else sp["name"]
+                    safe_u = _md_link_url(sp.get("url", ""))
+                    link = f"[{sp['name']}]({safe_u})" if safe_u else sp["name"]
                     lines.append(f"- {link} ({sp.get('kind', '')}) — {sp.get('takeaway', '')}")
             if rm.get("learning_resources"):
                 lines.append("\n**Courses & Docs:**")
                 for lr in rm["learning_resources"]:
-                    link = f"[{lr['title']}]({lr['url']})" if lr.get("url") else lr["title"]
+                    safe_u = _md_link_url(lr.get("url", ""))
+                    link = f"[{lr['title']}]({safe_u})" if safe_u else lr["title"]
                     lines.append(f"- {link} ({lr.get('provider', '')}) — {lr.get('why', '')}")
             if rm.get("pitfalls"):
                 lines.append("\n**Common Pitfalls:**")

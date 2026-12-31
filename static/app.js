@@ -1423,17 +1423,7 @@
           toast(err.message);
         }
       };
-    }
-    const gFirst = document.getElementById("guideOpenFirstBtn");
-    if (gFirst) {
-      gFirst.onclick = () => {
-        if (list.length) openRoadmapModal(list[0].id);
-        else document.getElementById("exploreContent")?.scrollIntoView({ behavior: "smooth" });
-      };
-    }
-    el.querySelectorAll("[data-guide-go]").forEach((btn) => {
-      btn.onclick = () => switchView(btn.dataset.guideGo);
-    }););
+    });
     body.querySelectorAll("[data-wr-delete]").forEach((btn) => {
       btn.onclick = async () => {
         const iid = Number(btn.dataset.wrDelete);

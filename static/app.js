@@ -39,7 +39,7 @@
   ]);
 
   const state = {
-    view: "explore", // explore | dump | skills | settings
+    view: "explore", // explore | dump | workbench | skills | settings
     mode: "categories", // categories | cards | matrix | table
     ideas: [],
     categories: [],
@@ -48,6 +48,16 @@
     relatedIdeas: {},
     settings: { preferred_provider: "openai", theme: "dark", onboarding_dismissed: false, api: {} },
     audit: [],
+    workbenchRuns: [],
+    wbSelectedIds: new Set(),
+    wbMode: "compare", // compare | evaluate | synthesize_roadmap | custom
+    wbPrompt: "",
+    wbExtraNotes: "",
+    wbProvider: "auto",
+    wbFilter: "",
+    wbRunning: false,
+    wbActiveRun: null,
+    ideaNotesCache: {},
     sampleDump: "",
     filterCat: "all",
     filterStatus: "all",
@@ -149,6 +159,8 @@
 
   function updateSidebarChrome() {
     document.getElementById("ideasCountPill").textContent = state.ideas.length;
+    const wbPill = document.getElementById("wbRunsPill");
+    if (wbPill) wbPill.textContent = state.workbenchRuns.length;
     const pill = document.getElementById("sidebarEngineStatus");
     const a = state.settings.api || {};
     if (a.openai_configured && state.settings.preferred_provider === "openai") {
@@ -178,6 +190,10 @@
     state.relatedIdeas = data.related_ideas || {};
     state.settings = data.settings || state.settings;
     state.audit = data.audit || [];
+    state.workbenchRuns = data.workbench_runs || [];
+    if (!state.wbActiveRun && state.workbenchRuns.length) {
+      state.wbActiveRun = state.workbenchRuns[0];
+    }
     state.sampleDump = data.sample_dump || "";
     if (state.settings.onboarding_dismissed) {
       localStorage.setItem("iat_hide_guide", "1");
@@ -263,7 +279,17 @@
     state.view = view;
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
     document.querySelectorAll(".view").forEach((s) => s.classList.toggle("active", s.id === `view-${view}`));
+    closeMobileSidebar();
     renderView();
+  }
+
+  function closeMobileSidebar() {
+    const sb = document.getElementById("sidebar");
+    const scrim = document.getElementById("sidebarScrim");
+    const btn = document.getElementById("mobileNavBtn");
+    if (sb) sb.classList.remove("open");
+    if (scrim) scrim.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-expanded", "false");
   }
 
   function renderView() {
@@ -290,6 +316,10 @@
       t.textContent = "Brain Dump Inbox";
       sub.textContent = "Paste messy thoughts, typos, half-sentences, or 20 ideas at once — we'll clean, score & map them.";
       renderDump();
+    } else if (state.view === "workbench") {
+      t.textContent = "Compare & Eval Lab";
+      sub.textContent = "Feed multiple ideas, all attached note logs, and fresh raw notes into the LLM to compare, critique, or synthesize one roadmap.";
+      renderWorkbench();
     } else if (state.view === "skills") {
       t.textContent = "Skill Leverage Map";
       sub.textContent = "See which single technical skills unlock the most projects in your Idea Atlas.";
@@ -623,7 +653,7 @@
         </div>
         ${first15 ? `<div class="start-15-box"><strong>First 15 min:</strong> ${esc(excerptPlain(first15, 125))}</div>` : ""}
         <div class="row-between" style="margin-top:auto;padding-top:4px;font-size:12px;color:var(--muted);">
-          <span>${(i.roadmap?.similar_projects || []).length} public projects · ${(i.roadmap?.learning_resources || []).length} guides</span>
+          <span>${(i.roadmap?.similar_projects || []).length} projects · ${(i.roadmap?.learning_resources || []).length} guides${i.notes_count ? ` · <strong style="color:var(--ink-muted)">${i.notes_count} note${i.notes_count === 1 ? "" : "s"}</strong>` : ""}</span>
           <strong>${i.progress.done}/${i.progress.total} steps →</strong>
         </div>
       </article>
@@ -1576,10 +1606,50 @@
       </div>
     `;
 
+    const cachedNotes = state.ideaNotesCache[idea.id];
+    const noteCountDisplay = cachedNotes ? cachedNotes.length : Number(idea.notes_count || 0);
     const notesHtml = `
-      <div>
-        <label class="sub" style="display:block;margin-bottom:5px;"><strong>Your Personal Notes</strong> (auto-saved on blur)</label>
-        <textarea class="textarea" id="bpNotes" style="min-height:80px;" placeholder="Jot links, progress thoughts, or tweaks here…">${esc(idea.user_notes || "")}</textarea>
+      <div class="stack" style="gap:12px;">
+        <div>
+          <label class="sub" style="display:block;margin-bottom:5px;"><strong>Summary Note</strong> (auto-saved on blur · included when re-analyzing or comparing)</label>
+          <textarea class="textarea" id="bpNotes" style="min-height:76px;" placeholder="Jot core direction, constraints, or links here…">${esc(idea.user_notes || "")}</textarea>
+        </div>
+
+        <div class="notes-log-box">
+          <div class="row-between mb-8">
+            <strong style="font-size:13.5px;">Research &amp; Progress Note Log <span class="badge">${noteCountDisplay}</span></strong>
+            <span class="sub">Every entry here is read by the LLM on Re-Analyze &amp; Compare Lab</span>
+          </div>
+          <div class="note-compose-row">
+            <select class="select" id="newNoteType" style="width:130px;flex-shrink:0;" aria-label="Note type">
+              <option value="note">Note</option>
+              <option value="research">Research</option>
+              <option value="decision">Decision</option>
+              <option value="question">Question</option>
+              <option value="update">Update</option>
+            </select>
+            <input class="input" id="newNoteInput" placeholder="Append a research finding, link, blocker, or decision…" />
+            <button class="primary-btn" id="addIdeaNoteBtn" type="button">Add Note</button>
+          </div>
+          <div class="note-log-list" id="ideaNoteLogList">
+            ${cachedNotes
+              ? (cachedNotes.length
+                ? cachedNotes.map((n) => `
+                  <div class="note-log-item">
+                    <div class="row-between" style="gap:8px;">
+                      <div class="btn-row" style="gap:6px;">
+                        <span class="badge note-type-${esc(n.note_type)}">${esc(n.note_type)}</span>
+                        <span class="sub mono-meta">${esc(n.created_at)}</span>
+                      </div>
+                      <button class="icon-btn note-del-btn" type="button" data-del-note="${n.id}" aria-label="Delete note" title="Delete note">✕</button>
+                    </div>
+                    <div class="note-log-text">${fmtInline(n.content)}</div>
+                  </div>
+                `).join("")
+                : `<div class="sub" style="padding:8px 2px;">No timestamped notes yet — add findings or open questions above as this idea evolves.</div>`)
+              : `<div class="sub" style="padding:8px 2px;">Loading notes…</div>`}
+          </div>
+        </div>
       </div>
     `;
 
@@ -1769,9 +1839,75 @@
     body.scrollTop = prevScrollTop;
 
     document.getElementById("bpFoot").innerHTML = `
-      <button class="danger-btn" id="bpDeleteBtn">Delete Idea</button>
+      <div class="btn-row">
+        <button class="danger-btn" id="bpDeleteBtn">Delete Idea</button>
+        <button class="ghost-btn" id="bpSendToLabBtn" type="button">Compare in Eval Lab →</button>
+      </div>
       <button class="primary-btn" id="bpDoneCloseBtn">Close Blueprint</button>
     `;
+
+    // Lazy-load timestamped note log for this idea
+    if (!state.ideaNotesCache[idea.id]) {
+      api(`/api/ideas/${idea.id}/notes`)
+        .then((res) => {
+          state.ideaNotesCache[idea.id] = res.notes || [];
+          idea.notes_count = state.ideaNotesCache[idea.id].length;
+          if (state.activeIdeaId === idea.id) renderRoadmapModal();
+        })
+        .catch(() => {});
+    }
+
+    const addNoteBtn = document.getElementById("addIdeaNoteBtn");
+    const newNoteInput = document.getElementById("newNoteInput");
+    if (addNoteBtn && newNoteInput) {
+      const submitNote = async () => {
+        const content = newNoteInput.value.trim();
+        const note_type = document.getElementById("newNoteType")?.value || "note";
+        if (!content) return toast("Type a note first");
+        addNoteBtn.disabled = true;
+        try {
+          const res = await api(`/api/ideas/${idea.id}/notes`, {
+            method: "POST",
+            body: JSON.stringify({ content, note_type }),
+          });
+          state.ideaNotesCache[idea.id] = res.notes || [];
+          idea.notes_count = state.ideaNotesCache[idea.id].length;
+          renderRoadmapModal();
+          if (state.view === "explore") renderExplore();
+          toast("Note added");
+        } catch (err) {
+          addNoteBtn.disabled = false;
+          toast(err.message || "Failed to add note");
+        }
+      };
+      addNoteBtn.onclick = submitNote;
+      newNoteInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); submitNote(); } };
+    }
+
+    body.querySelectorAll("[data-del-note]").forEach((btn) => {
+      btn.onclick = async () => {
+        const nid = Number(btn.dataset.delNote);
+        try {
+          await api(`/api/notes/${nid}`, { method: "DELETE" });
+          const next = (state.ideaNotesCache[idea.id] || []).filter((x) => x.id !== nid);
+          state.ideaNotesCache[idea.id] = next;
+          idea.notes_count = next.length;
+          renderRoadmapModal();
+          toast("Note removed");
+        } catch (err) {
+          toast(err.message || "Failed to delete note");
+        }
+      };
+    });
+
+    const sendLabBtn = document.getElementById("bpSendToLabBtn");
+    if (sendLabBtn) {
+      sendLabBtn.onclick = () => {
+        state.wbSelectedIds.add(idea.id);
+        closeRoadmapModal();
+        switchView("workbench");
+      };
+    }
 
     // Wire Copy Agent Build Spec
     document.getElementById("bpCopySpecBtn").onclick = async () => {
@@ -2804,11 +2940,432 @@
     };
   }
 
+  /* ==================== COMPARE & EVAL LAB (MULTI-IDEA LLM WORKBENCH) ==================== */
+  function workbenchRunToMarkdown(run) {
+    const r = run?.result || {};
+    const lines = [
+      `# ${r.headline || "Idea Atlas Evaluation"}`,
+      `_Mode: \`${run.mode}\` | Engine: \`${run.provider}${run.model ? ` / ${run.model}` : ""}\` | ${run.created_at || ""}_`,
+      "",
+      r.executive_summary || "",
+      "",
+    ];
+    if (r.winner_now || r.winner_long_term) {
+      lines.push(`- **Best Immediate Win:** ${r.winner_now || "—"}`);
+      lines.push(`- **Best Long-Term Bet:** ${r.winner_long_term || "—"}`);
+      lines.push("");
+    }
+    if ((r.verdicts || []).length) {
+      lines.push("## Verdicts");
+      r.verdicts.forEach((v) => lines.push(`- **${v.stance}** — ${v.title}: ${v.reason}`));
+      lines.push("");
+    }
+    if ((r.blind_spots || []).length) {
+      lines.push("## Blind Spots & Unstated Assumptions");
+      r.blind_spots.forEach((b) => lines.push(`- ${b}`));
+      lines.push("");
+    }
+    if ((r.synergies || []).length) {
+      lines.push("## Synergies & Shared Skills");
+      r.synergies.forEach((s) => lines.push(`- ${s}`));
+      lines.push("");
+    }
+    if ((r.synthesized_phases || []).length) {
+      lines.push("## Synthesized Roadmap");
+      r.synthesized_phases.forEach((ph) => {
+        lines.push(`\n### Phase ${ph.phase_num}: ${ph.title} (${ph.duration})`);
+        if (ph.goal) lines.push(`_${ph.goal}_`);
+        (ph.steps || []).forEach((st) => lines.push(`- [ ] ${st}`));
+      });
+      lines.push("");
+    }
+    if (r.recommended_next_15_min) {
+      lines.push(`**Next 15 Minutes:** ${r.recommended_next_15_min}`);
+    }
+    return lines.join("\n");
+  }
+
+  function renderWorkbench() {
+    const el = document.getElementById("view-workbench");
+    const q = state.wbFilter.trim().toLowerCase();
+    const visibleIdeas = state.ideas.filter((i) =>
+      !q || i.title.toLowerCase().includes(q) || i.category.toLowerCase().includes(q)
+    );
+    const activeRun = state.wbActiveRun;
+    const res = activeRun?.result || null;
+
+    const modeMeta = [
+      { id: "compare", label: "Compare Head-to-Head", hint: "Scoreboard, trade-offs, best now vs long-term" },
+      { id: "evaluate", label: "Critique & Blind Spots", hint: "Blunt anti-sycophancy review: cut, merge, or build" },
+      { id: "synthesize_roadmap", label: "Synthesize Roadmap", hint: "Order selected ideas into one phased execution plan" },
+      { id: "custom", label: "Ask Anything", hint: "Ask any custom question across selected ideas & notes" },
+    ];
+
+    el.innerHTML = `
+      <div class="wb-layout">
+        <div class="stack">
+          <div class="card">
+            <div class="row-between mb-12">
+              <div>
+                <h3 style="margin:0;font-size:15.5px;">1. Select Ideas to Read (${state.wbSelectedIds.size} selected)</h3>
+                <div class="sub">The LLM reads titles, scores, rationales, skills, summary notes, and every timestamped research note.</div>
+              </div>
+              <div class="btn-row" style="gap:6px;">
+                <button class="chip-btn" type="button" id="wbPickFocus">Active Focus</button>
+                <button class="chip-btn" type="button" id="wbPickTop5">Top 5 ROI</button>
+                <button class="chip-btn" type="button" id="wbPickAll">All</button>
+                <button class="chip-btn" type="button" id="wbPickClear">Clear</button>
+              </div>
+            </div>
+            <input class="input mb-12" id="wbFilterInput" value="${esc(state.wbFilter)}" placeholder="Filter ideas by title or category…" />
+            <div class="wb-idea-list">
+              ${visibleIdeas.map((i) => {
+                const checked = state.wbSelectedIds.has(i.id);
+                const nCount = (state.ideaNotesCache[i.id]?.length ?? i.notes_count ?? 0);
+                return `
+                  <label class="wb-idea-item ${checked ? "selected" : ""}">
+                    <input type="checkbox" data-wb-pick="${i.id}" ${checked ? "checked" : ""} />
+                    <div style="min-width:0;flex:1;">
+                      <div class="wb-idea-title">${esc(i.title)}</div>
+                      <div class="sub">${esc(i.category)} · Diff ${i.difficulty_score} · Val ${i.usefulness_score} · Ind ${i.industry_relevancy_score}${nCount ? ` · <strong>${nCount} note${nCount === 1 ? "" : "s"}</strong>` : ""}</div>
+                    </div>
+                  </label>
+                `;
+              }).join("") || `<div class="sub">No matching ideas.</div>`}
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 style="margin:0 0 8px;font-size:15.5px;">2. Mode &amp; Extra Context</h3>
+            <div class="wb-mode-grid mb-12">
+              ${modeMeta.map((m) => `
+                <button type="button" class="wb-mode-btn ${state.wbMode === m.id ? "active" : ""}" data-wb-mode="${m.id}">
+                  <strong>${esc(m.label)}</strong>
+                  <span>${esc(m.hint)}</span>
+                </button>
+              `).join("")}
+            </div>
+            <label class="sub" style="display:block;margin-bottom:5px;">Question, Goal, or Constraint (Optional)</label>
+            <textarea class="textarea mb-12" id="wbPromptInput" style="min-height:70px;" placeholder="e.g. Which 2 combine into the strongest weekend build for my goals? Be honest about what I should drop.">${esc(state.wbPrompt)}</textarea>
+
+            <label class="sub" style="display:block;margin-bottom:5px;">Extra Unsaved Notes / Fresh Ideas (Optional)</label>
+            <textarea class="textarea mb-12" id="wbExtraNotesInput" style="min-height:92px;" placeholder="Paste extra raw notes, links, constraints, or fresh thoughts to evaluate alongside the selected Atlas ideas…">${esc(state.wbExtraNotes)}</textarea>
+
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <select class="select" id="wbProviderSel" style="width:auto;">
+                <option value="auto" ${state.wbProvider === "auto" ? "selected" : ""}>Auto Engine (Best Available)</option>
+                <option value="openai" ${state.wbProvider === "openai" ? "selected" : ""}>OpenAI (GPT)</option>
+                <option value="gemini" ${state.wbProvider === "gemini" ? "selected" : ""}>Google Gemini</option>
+                <option value="offline" ${state.wbProvider === "offline" ? "selected" : ""}>Offline Heuristic (Instant)</option>
+              </select>
+              <button class="primary-btn" id="wbRunBtn" type="button" ${state.wbRunning ? "disabled" : ""}>
+                ${state.wbRunning ? "Evaluating…" : "Run Analysis"}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          ${res ? `
+            <div class="card wb-result-card">
+              <div class="row-between mb-12" style="flex-wrap:wrap;gap:8px;">
+                <div class="btn-row" style="gap:6px;">
+                  <span class="badge blue">${esc(activeRun.mode.replace("_", " "))}</span>
+                  ${sourceBadge(activeRun.provider)}
+                  <span class="sub mono-meta">${esc(activeRun.created_at || "")}</span>
+                </div>
+                <div class="btn-row" style="gap:6px;">
+                  <button class="ghost-btn" id="wbCopyMdBtn" type="button">Copy Markdown</button>
+                  ${(res.synthesized_phases || []).length ? `<button class="primary-btn" id="wbSaveRoadmapBtn" type="button">Save as Roadmap Idea</button>` : ""}
+                </div>
+              </div>
+
+              <h2 style="margin:0 0 6px;font-size:21px;letter-spacing:-0.4px;">${esc(res.headline || "Analysis")}</h2>
+              <p style="margin:0 0 14px;color:var(--ink-muted);">${fmtInline(res.executive_summary || "")}</p>
+
+              ${(res.winner_now || res.winner_long_term) ? `
+                <div class="grid-2 mb-16">
+                  <div class="wb-winner-tile">
+                    <div class="eyebrow-label">Best Immediate Win</div>
+                    <strong>${esc(res.winner_now || "—")}</strong>
+                  </div>
+                  <div class="wb-winner-tile">
+                    <div class="eyebrow-label">Strongest Long-Term Bet</div>
+                    <strong>${esc(res.winner_long_term || "—")}</strong>
+                  </div>
+                </div>
+              ` : ""}
+
+              ${res.recommended_next_15_min ? `
+                <div class="bp-first15 mb-16">
+                  <h4>Next 15 Minutes</h4>
+                  <div style="font-size:14px;font-weight:500;">${fmtInline(res.recommended_next_15_min)}</div>
+                </div>
+              ` : ""}
+
+              ${(res.comparison_rows || []).length ? `
+                <div class="mb-16">
+                  <h3 style="margin:0 0 8px;font-size:14.5px;">Comparison Table</h3>
+                  <div class="table-wrap">
+                    <table class="data-table">
+                      <thead>
+                        <tr><th>Idea</th><th>Diff</th><th>Val</th><th>Ind</th><th>Time</th><th>Biggest Risk</th></tr>
+                      </thead>
+                      <tbody>
+                        ${res.comparison_rows.map((row) => `
+                          <tr>
+                            <td><strong>${esc(row.title)}</strong><div class="sub">${fmtInline(row.unique_edge || "")}</div></td>
+                            <td class="mono-num">${row.difficulty}</td>
+                            <td class="mono-num">${row.usefulness}</td>
+                            <td class="mono-num">${row.industry}</td>
+                            <td class="sub">${esc(row.est_time || "")}</td>
+                            <td class="sub">${fmtInline(row.biggest_risk || "")}</td>
+                          </tr>
+                        `).join("")}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ` : ""}
+
+              ${(res.verdicts || []).length ? `
+                <div class="mb-16">
+                  <h3 style="margin:0 0 8px;font-size:14.5px;">Honest Verdicts</h3>
+                  <div class="stack" style="gap:8px;">
+                    ${res.verdicts.map((v) => {
+                      const cls = v.stance === "Build Now" ? "green" : (v.stance === "Park" ? "red" : (v.stance === "Merge" ? "purple" : "amber"));
+                      return `
+                        <div class="ref-card">
+                          <div class="row-between" style="gap:8px;">
+                            <strong>${esc(v.title)}</strong>
+                            <span class="badge ${cls}">${esc(v.stance)}</span>
+                          </div>
+                          <div class="sub" style="margin-top:4px;">${fmtInline(v.reason || "")}</div>
+                        </div>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              ` : ""}
+
+              ${((res.blind_spots || []).length || (res.synergies || []).length) ? `
+                <div class="grid-2 mb-16">
+                  <div class="pitfall-box">
+                    <strong>Blind Spots &amp; Assumptions</strong>
+                    <ul style="margin:6px 0 0;padding-left:18px;font-size:13px;">
+                      ${(res.blind_spots || []).map((b) => `<li style="margin-bottom:4px;">${fmtInline(b)}</li>`).join("") || "<li>None flagged.</li>"}
+                    </ul>
+                  </div>
+                  <div class="ref-card">
+                    <strong>Shared Skills &amp; Synergies</strong>
+                    <ul style="margin:6px 0 0;padding-left:18px;font-size:13px;">
+                      ${(res.synergies || []).map((s) => `<li style="margin-bottom:4px;">${fmtInline(s)}</li>`).join("") || "<li>Run with 2+ ideas to detect overlap.</li>"}
+                    </ul>
+                  </div>
+                </div>
+              ` : ""}
+
+              ${(res.synthesized_phases || []).length ? `
+                <div class="mb-16">
+                  <h3 style="margin:0 0 8px;font-size:14.5px;">Synthesized Sequenced Roadmap</h3>
+                  <div class="stack" style="gap:10px;">
+                    ${res.synthesized_phases.map((ph) => `
+                      <div class="phase-card">
+                        <div class="row-between">
+                          <strong>Phase ${ph.phase_num}: ${esc(ph.title)}</strong>
+                          <span class="badge">${esc(ph.duration)}</span>
+                        </div>
+                        ${ph.goal ? `<div class="sub" style="margin:4px 0 6px;">${fmtInline(ph.goal)}</div>` : ""}
+                        ${(ph.idea_titles || []).length ? `<div class="btn-row mb-8" style="gap:4px;">${ph.idea_titles.map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>` : ""}
+                        <ul style="margin:4px 0 0;padding-left:18px;font-size:13px;">
+                          ${(ph.steps || []).map((s) => `<li style="margin-bottom:3px;">${fmtInline(s)}</li>`).join("")}
+                        </ul>
+                      </div>
+                    `).join("")}
+                  </div>
+                </div>
+              ` : ""}
+
+              ${res.answer_markdown ? `
+                <div class="ref-card">
+                  <div class="eyebrow-label mb-8">Full Synthesis</div>
+                  <div class="wb-answer-text">${fmtInline(res.answer_markdown).replace(/\n/g, "<br>")}</div>
+                </div>
+              ` : ""}
+            </div>
+          ` : `
+            <div class="card empty-state-card">
+              <div class="eyebrow-label">Ready</div>
+              <h3 style="margin:6px 0;">Select ideas or paste notes on the left</h3>
+              <p class="sub" style="max-width:460px;margin:0 auto;">Compare projects head-to-head, stress-test assumptions with anti-sycophancy critique, or combine several notes into one sequenced roadmap. Works offline immediately or with your OpenAI / Gemini key.</p>
+            </div>
+          `}
+
+          <div class="card">
+            <div class="row-between mb-8">
+              <h3 style="margin:0;font-size:14.5px;">Saved Evaluation History (${state.workbenchRuns.length})</h3>
+            </div>
+            ${state.workbenchRuns.length ? `
+              <div class="stack" style="gap:6px;">
+                ${state.workbenchRuns.map((run) => `
+                  <div class="wb-history-row ${activeRun?.id === run.id ? "active" : ""}">
+                    <button type="button" class="wb-history-open" data-wb-open="${run.id}">
+                      <strong>${esc(run.result?.headline || run.mode)}</strong>
+                      <span class="sub">${esc(run.mode.replace("_", " "))} · ${esc(run.provider)} · ${(run.idea_ids || []).length} idea(s) · ${esc(run.created_at)}</span>
+                    </button>
+                    <button type="button" class="icon-btn" data-wb-del="${run.id}" aria-label="Delete run" title="Delete saved run">✕</button>
+                  </div>
+                `).join("")}
+              </div>
+            ` : `<div class="sub">No saved runs yet. Every evaluation you run is kept here automatically.</div>`}
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Wire selector controls
+    document.getElementById("wbFilterInput").oninput = (e) => {
+      state.wbFilter = e.target.value;
+      renderWorkbench();
+      const inp = document.getElementById("wbFilterInput");
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    };
+    el.querySelectorAll("[data-wb-pick]").forEach((cb) => {
+      cb.onchange = () => {
+        const id = Number(cb.dataset.wbPick);
+        if (cb.checked) state.wbSelectedIds.add(id);
+        else state.wbSelectedIds.delete(id);
+        renderWorkbench();
+      };
+    });
+    document.getElementById("wbPickFocus").onclick = () => {
+      state.wbSelectedIds = new Set(state.ideas.filter((i) => i.status === "in_progress" || i.status === "next_up" || i.pinned).map((i) => i.id));
+      renderWorkbench();
+    };
+    document.getElementById("wbPickTop5").onclick = () => {
+      const top = [...state.ideas].sort((a, b) => b.roi_score - a.roi_score).slice(0, 5);
+      state.wbSelectedIds = new Set(top.map((i) => i.id));
+      renderWorkbench();
+    };
+    document.getElementById("wbPickAll").onclick = () => {
+      state.wbSelectedIds = new Set(state.ideas.map((i) => i.id));
+      renderWorkbench();
+    };
+    document.getElementById("wbPickClear").onclick = () => {
+      state.wbSelectedIds.clear();
+      renderWorkbench();
+    };
+    el.querySelectorAll("[data-wb-mode]").forEach((btn) => {
+      btn.onclick = () => {
+        state.wbMode = btn.dataset.wbMode;
+        renderWorkbench();
+      };
+    });
+    document.getElementById("wbPromptInput").oninput = (e) => { state.wbPrompt = e.target.value; };
+    document.getElementById("wbExtraNotesInput").oninput = (e) => { state.wbExtraNotes = e.target.value; };
+    document.getElementById("wbProviderSel").onchange = (e) => { state.wbProvider = e.target.value; };
+
+    document.getElementById("wbRunBtn").onclick = async () => {
+      const ids = Array.from(state.wbSelectedIds);
+      if (!ids.length && !state.wbExtraNotes.trim()) {
+        return toast("Select at least one idea or paste extra notes first");
+      }
+      state.wbRunning = true;
+      renderWorkbench();
+      try {
+        const resp = await api("/api/workbench/run", {
+          method: "POST",
+          body: JSON.stringify({
+            mode: state.wbMode,
+            idea_ids: ids,
+            prompt: state.wbPrompt,
+            extra_notes: state.wbExtraNotes,
+            provider: state.wbProvider,
+          }),
+        });
+        state.wbActiveRun = resp.run;
+        state.workbenchRuns = [resp.run, ...state.workbenchRuns.filter((x) => x.id !== resp.run.id)];
+        updateSidebarChrome();
+        toast(resp.notice || `Evaluated via ${resp.run.provider.toUpperCase()} (${resp.latency_ms} ms)`);
+      } catch (err) {
+        toast(err.message || "Workbench run failed");
+      } finally {
+        state.wbRunning = false;
+        renderWorkbench();
+      }
+    };
+
+    const copyBtn = document.getElementById("wbCopyMdBtn");
+    if (copyBtn && activeRun) {
+      copyBtn.onclick = async () => {
+        try {
+          await copyTextToClipboard(workbenchRunToMarkdown(activeRun));
+          toast("Evaluation copied as Markdown");
+        } catch {
+          toast("Clipboard unavailable");
+        }
+      };
+    }
+    const saveRmBtn = document.getElementById("wbSaveRoadmapBtn");
+    if (saveRmBtn && activeRun) {
+      saveRmBtn.onclick = async () => {
+        saveRmBtn.disabled = true;
+        try {
+          const resp = await api("/api/workbench/save-roadmap", {
+            method: "POST",
+            body: JSON.stringify({ run_id: activeRun.id }),
+          });
+          await loadBootstrap();
+          toast(`Saved "${resp.idea.title}" to your Atlas!`);
+          openRoadmapModal(resp.idea.id);
+        } catch (err) {
+          saveRmBtn.disabled = false;
+          toast(err.message || "Failed to save roadmap");
+        }
+      };
+    }
+
+    el.querySelectorAll("[data-wb-open]").forEach((btn) => {
+      btn.onclick = () => {
+        const rid = Number(btn.dataset.wbOpen);
+        state.wbActiveRun = state.workbenchRuns.find((r) => r.id === rid) || null;
+        renderWorkbench();
+      };
+    });
+    el.querySelectorAll("[data-wb-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const rid = Number(btn.dataset.wbDel);
+        try {
+          await api(`/api/workbench/runs/${rid}`, { method: "DELETE" });
+          state.workbenchRuns = state.workbenchRuns.filter((r) => r.id !== rid);
+          if (state.wbActiveRun?.id === rid) state.wbActiveRun = state.workbenchRuns[0] || null;
+          updateSidebarChrome();
+          renderWorkbench();
+          toast("Saved evaluation deleted");
+        } catch (err) {
+          toast(err.message || "Delete failed");
+        }
+      };
+    });
+  }
+
   /* ==================== BOOT ==================== */
   function wireGlobal() {
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.onclick = () => switchView(b.dataset.view);
     });
+    const mobBtn = document.getElementById("mobileNavBtn");
+    const scrim = document.getElementById("sidebarScrim");
+    const sb = document.getElementById("sidebar");
+    if (mobBtn && sb && scrim) {
+      mobBtn.onclick = () => {
+        const opening = !sb.classList.contains("open");
+        sb.classList.toggle("open", opening);
+        scrim.classList.toggle("hidden", !opening);
+        mobBtn.setAttribute("aria-expanded", String(opening));
+      };
+      scrim.onclick = closeMobileSidebar;
+    }
     document.getElementById("reopenGuideBtn").onclick = async () => {
       state.settings.onboarding_dismissed = false;
       localStorage.removeItem("iat_hide_guide");
@@ -2836,6 +3393,7 @@
       if (e.key === "Escape") {
         closeRoadmapModal();
         closeCreateIdeaModal();
+        closeMobileSidebar();
       }
       if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
         const s = document.getElementById("searchInput");

@@ -87,6 +87,28 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
                 error_msg TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
+
+            CREATE TABLE IF NOT EXISTS idea_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                idea_id INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+                note_type TEXT NOT NULL DEFAULT 'note', -- note | research | question | update | decision
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_idea_notes_idea_id ON idea_notes(idea_id);
+
+            CREATE TABLE IF NOT EXISTS workbench_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL DEFAULT 'compare', -- compare | evaluate | synthesize_roadmap | custom
+                prompt TEXT NOT NULL DEFAULT '',
+                extra_notes TEXT NOT NULL DEFAULT '',
+                idea_ids_json TEXT NOT NULL DEFAULT '[]',
+                provider TEXT NOT NULL DEFAULT 'offline',
+                model TEXT NOT NULL DEFAULT '',
+                result_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
             """
         )
 
@@ -202,7 +224,11 @@ def insert_idea(
     return int(cur.lastrowid)
 
 
-def serialize_idea(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_idea(
+    row: sqlite3.Row,
+    notes_count: int = 0,
+    notes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     roadmap = json.loads(row["roadmap_json"] or "{}")
     skills = json.loads(row["skills_json"] or "[]")
     total_steps = 0
@@ -217,7 +243,7 @@ def serialize_idea(row: sqlite3.Row) -> dict[str, Any]:
     diff = int(row["difficulty_score"])
     # Sweet-spot ROI score (higher usefulness + relevancy, penalized gently by steep difficulty)
     roi = round((use * 0.65 + ind * 0.55) - (diff * 0.35), 2)
-    return {
+    out = {
         "id": row["id"],
         "dump_id": row["dump_id"],
         "title": row["title"],
@@ -241,6 +267,7 @@ def serialize_idea(row: sqlite3.Row) -> dict[str, Any]:
         "user_notes": row["user_notes"],
         "local_path": row["local_path"] if "local_path" in row.keys() and row["local_path"] else "",
         "roi_score": roi,
+        "notes_count": int(notes_count),
         "progress": {
             "done": done_steps,
             "total": total_steps,
@@ -249,6 +276,117 @@ def serialize_idea(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if notes is not None:
+        out["notes"] = notes
+        out["notes_count"] = len(notes)
+    return out
+
+
+VALID_NOTE_TYPES = ("note", "research", "question", "update", "decision")
+
+
+def get_all_note_counts(conn: sqlite3.Connection) -> dict[int, int]:
+    rows = conn.execute("SELECT idea_id, COUNT(*) AS cnt FROM idea_notes GROUP BY idea_id").fetchall()
+    return {int(r["idea_id"]): int(r["cnt"]) for r in rows}
+
+
+def get_notes_for_idea(conn: sqlite3.Connection, idea_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, idea_id, note_type, content, created_at FROM idea_notes WHERE idea_id = ? ORDER BY id DESC",
+        (int(idea_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_idea_note(
+    conn: sqlite3.Connection,
+    idea_id: int,
+    content: str,
+    note_type: str = "note",
+) -> dict[str, Any]:
+    nt = str(note_type or "note").strip().lower()
+    if nt not in VALID_NOTE_TYPES:
+        nt = "note"
+    text = str(content or "").strip()
+    cur = conn.execute(
+        "INSERT INTO idea_notes (idea_id, note_type, content) VALUES (?, ?, ?)",
+        (int(idea_id), nt, text[:4000]),
+    )
+    conn.execute("UPDATE ideas SET updated_at = datetime('now') WHERE id = ?", (int(idea_id),))
+    row = conn.execute(
+        "SELECT id, idea_id, note_type, content, created_at FROM idea_notes WHERE id = ?",
+        (int(cur.lastrowid),),
+    ).fetchone()
+    return dict(row)
+
+
+def delete_idea_note(conn: sqlite3.Connection, note_id: int) -> int:
+    cur = conn.execute("DELETE FROM idea_notes WHERE id = ?", (int(note_id),))
+    return int(cur.rowcount or 0)
+
+
+def save_workbench_run(
+    conn: sqlite3.Connection,
+    mode: str,
+    prompt: str,
+    extra_notes: str,
+    idea_ids: list[int],
+    provider: str,
+    model: str,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    cur = conn.execute(
+        """
+        INSERT INTO workbench_runs (mode, prompt, extra_notes, idea_ids_json, provider, model, result_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            mode,
+            str(prompt or "")[:2000],
+            str(extra_notes or "")[:6000],
+            json.dumps([int(i) for i in idea_ids]),
+            provider,
+            model,
+            json.dumps(result, ensure_ascii=False),
+        ),
+    )
+    row = conn.execute("SELECT * FROM workbench_runs WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+    return serialize_workbench_run(row)
+
+
+def serialize_workbench_run(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        idea_ids = json.loads(row["idea_ids_json"] or "[]")
+    except (TypeError, ValueError):
+        idea_ids = []
+    try:
+        result = json.loads(row["result_json"] or "{}")
+    except (TypeError, ValueError):
+        result = {}
+    return {
+        "id": int(row["id"]),
+        "mode": row["mode"],
+        "prompt": row["prompt"],
+        "extra_notes": row["extra_notes"],
+        "idea_ids": idea_ids,
+        "provider": row["provider"],
+        "model": row["model"],
+        "result": result,
+        "created_at": row["created_at"],
+    }
+
+
+def list_workbench_runs(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM workbench_runs ORDER BY id DESC LIMIT ?",
+        (max(1, min(100, int(limit))),),
+    ).fetchall()
+    return [serialize_workbench_run(r) for r in rows]
+
+
+def delete_workbench_run(conn: sqlite3.Connection, run_id: int) -> int:
+    cur = conn.execute("DELETE FROM workbench_runs WHERE id = ?", (int(run_id),))
+    return int(cur.rowcount or 0)
 
 
 def aggregate_skills(ideas: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -404,6 +542,15 @@ def export_markdown(ideas: list[dict[str, Any]]) -> str:
                 lines.append("\n**Personal Notes:**")
                 for note_ln in notes.splitlines():
                     lines.append(f"> {note_ln}" if note_ln.strip() else ">")
+            note_log = idea.get("notes") or []
+            if note_log:
+                lines.append("\n**Note Log:**")
+                for n in note_log:
+                    ntag = str(n.get("note_type", "note")).upper()
+                    nts = str(n.get("created_at", ""))
+                    lines.append(f"- **[{ntag}]** ({nts})")
+                    for nl in str(n.get("content", "")).splitlines():
+                        lines.append(f"  > {nl}" if nl.strip() else "  >")
             orig = str(idea.get("original_text") or "").strip()
             if orig:
                 lines.append("\n**Original Raw Note:**")

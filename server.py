@@ -23,6 +23,7 @@ STATIC_DIR = BASE_DIR / "static"
 sys.path.insert(0, str(BASE_DIR))
 
 from analyzer import (
+    VALID_WORKBENCH_MODES,
     analyze_offline,
     analyze_with_gemini,
     analyze_with_openai,
@@ -30,17 +31,27 @@ from analyzer import (
     load_api_config,
     normalize_idea_dict,
     public_api_status,
+    run_workbench_llm,
+    run_workbench_offline,
     save_env_local,
     test_provider_connection,
 )
 from app_db import (
     DEFAULT_DB_PATH,
+    VALID_NOTE_TYPES,
+    add_idea_note,
     aggregate_skills,
     compute_related_ideas,
+    delete_idea_note,
+    delete_workbench_run,
     export_markdown,
+    get_all_note_counts,
     get_conn,
+    get_notes_for_idea,
     init_db,
     insert_idea,
+    list_workbench_runs,
+    save_workbench_run,
     serialize_idea,
 )
 from seed_data import CANONICAL_SKILLS, CATEGORIES, RAW_SAMPLE_DUMP
@@ -449,13 +460,32 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         self._send_json({"status": "ok", "app": "idea-triage"})
                         return
 
+                    if path.startswith("/api/ideas/") and path.endswith("/notes"):
+                        parts = path.strip("/").split("/")
+                        if len(parts) != 4 or parts[0] != "api" or parts[1] != "ideas" or parts[3] != "notes":
+                            self._send_json({"error": "Endpoint not found"}, 404)
+                            return
+                        iid = _parse_idea_id(parts[2])
+                        exists = conn.execute("SELECT id FROM ideas WHERE id = ?", (iid,)).fetchone()
+                        if not exists:
+                            self._send_json({"error": "Idea not found"}, 404)
+                            return
+                        self._send_json({"notes": get_notes_for_idea(conn, iid)})
+                        return
+
+                    if path == "/api/workbench/runs":
+                        self._send_json({"runs": list_workbench_runs(conn, limit=30)})
+                        return
+
                     if path == "/api/bootstrap":
+                        note_counts = get_all_note_counts(conn)
                         rows = conn.execute("SELECT * FROM ideas ORDER BY pinned DESC, id ASC").fetchall()
-                        ideas = [serialize_idea(r) for r in rows]
+                        ideas = [serialize_idea(r, notes_count=note_counts.get(int(r["id"]), 0)) for r in rows]
                         settings = _get_settings(conn, base_dir)
                         skills = aggregate_skills(ideas)
                         related = compute_related_ideas(ideas)
                         audits = [dict(r) for r in conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 25").fetchall()]
+                        runs = list_workbench_runs(conn, limit=20)
                         self._send_json(
                             {
                                 "ideas": ideas,
@@ -465,14 +495,16 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                                 "related_ideas": {str(k): v for k, v in related.items()},
                                 "settings": settings,
                                 "audit": audits,
+                                "workbench_runs": runs,
                                 "sample_dump": RAW_SAMPLE_DUMP,
                             }
                         )
                         return
 
                     if path == "/api/ideas":
+                        note_counts = get_all_note_counts(conn)
                         rows = conn.execute("SELECT * FROM ideas ORDER BY pinned DESC, id ASC").fetchall()
-                        ideas = [serialize_idea(r) for r in rows]
+                        ideas = [serialize_idea(r, notes_count=note_counts.get(int(r["id"]), 0)) for r in rows]
                         cat = qs.get("category", [None])[0]
                         status_f = qs.get("status", [None])[0]
                         q = (qs.get("q", [""])[0] or "").strip().lower()
@@ -502,13 +534,15 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                     if path == "/api/export.json":
                         rows = conn.execute("SELECT * FROM ideas ORDER BY id ASC").fetchall()
-                        ideas = [serialize_idea(r) for r in rows]
+                        ideas = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
+                        runs = list_workbench_runs(conn, limit=50)
                         # Explicitly exclude any API keys from backups!
                         payload = {
                             "app": "idea-triage",
                             "exported_at": date.today().isoformat(),
                             "ideas_count": len(ideas),
                             "ideas": ideas,
+                            "workbench_runs": runs,
                         }
                         self._send_text(
                             json.dumps(payload, indent=2, ensure_ascii=False),
@@ -519,7 +553,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
 
                     if path == "/api/export.md":
                         rows = conn.execute("SELECT * FROM ideas ORDER BY pinned DESC, id ASC").fetchall()
-                        ideas = [serialize_idea(r) for r in rows]
+                        ideas = [serialize_idea(r, notes=get_notes_for_idea(conn, int(r["id"]))) for r in rows]
                         md = export_markdown(ideas)
                         self._send_text(md, content_type="text/markdown; charset=utf-8", filename="idea-atlas-roadmaps.md")
                         return
@@ -769,6 +803,160 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                     self._send_json({"imported": len(imported), "skipped": skipped, "ideas": imported})
                     return
 
+                if path.startswith("/api/ideas/") and path.endswith("/notes"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4 or parts[0] != "api" or parts[1] != "ideas" or parts[3] != "notes":
+                        self._send_json({"error": "Endpoint not found"}, 404)
+                        return
+                    iid = _parse_idea_id(parts[2])
+                    content = str(body.get("content", "")).strip()
+                    if not content:
+                        self._send_json({"error": "Note content cannot be empty."}, 400)
+                        return
+                    note_type = str(body.get("note_type", "note")).strip().lower()
+                    if note_type not in VALID_NOTE_TYPES:
+                        note_type = "note"
+                    with get_conn(db_path) as conn:
+                        exists = conn.execute("SELECT id FROM ideas WHERE id = ?", (iid,)).fetchone()
+                        if not exists:
+                            self._send_json({"error": "Idea not found"}, 404)
+                            return
+                        note = add_idea_note(conn, iid, content, note_type=note_type)
+                        notes = get_notes_for_idea(conn, iid)
+                    self._send_json({"note": note, "notes": notes, "notes_count": len(notes)}, 201)
+                    return
+
+                if path == "/api/workbench/run":
+                    mode = str(body.get("mode", "compare")).strip().lower()
+                    if mode not in VALID_WORKBENCH_MODES:
+                        self._send_json({"error": f"Invalid workbench mode: {mode!r}"}, 400)
+                        return
+                    raw_ids = body.get("idea_ids") or []
+                    if not isinstance(raw_ids, list):
+                        self._send_json({"error": "idea_ids must be a list of integers."}, 400)
+                        return
+                    idea_ids: list[int] = []
+                    for x in raw_ids[:20]:
+                        idea_ids.append(_parse_idea_id(str(x)))
+                    user_prompt = str(body.get("prompt", "")).strip()
+                    extra_notes = str(body.get("extra_notes", "")).strip()
+                    req_provider = str(body.get("provider", "auto")).strip().lower()
+                    if not idea_ids and not extra_notes:
+                        self._send_json({"error": "Select at least one idea or paste extra notes to evaluate."}, 400)
+                        return
+
+                    with get_conn(db_path) as conn:
+                        settings = _get_settings(conn, base_dir)
+                        selected: list[dict[str, Any]] = []
+                        if idea_ids:
+                            placeholders = ",".join("?" for _ in idea_ids)
+                            rows = conn.execute(
+                                f"SELECT * FROM ideas WHERE id IN ({placeholders}) ORDER BY pinned DESC, id ASC",
+                                idea_ids,
+                            ).fetchall()
+                            for r in rows:
+                                rid = int(r["id"])
+                                selected.append(serialize_idea(r, notes=get_notes_for_idea(conn, rid)))
+
+                    try:
+                        used_provider, used_model, notice = _resolve_analysis_provider(
+                            req_provider, base_dir, preferred_provider=settings["preferred_provider"]
+                        )
+                    except Exception as err:
+                        with get_conn(db_path) as conn:
+                            _record_audit(conn, f"workbench_{mode}", req_provider, "", len(selected), 0, status="error", error_msg=str(err))
+                        self._send_json({"error": str(err)}, 400)
+                        return
+
+                    cfg = load_api_config(base_dir)
+                    t0 = time.monotonic()
+                    try:
+                        # Network/LLM call strictly OUTSIDE SQLite lock
+                        if used_provider == "openai":
+                            result = run_workbench_llm(
+                                selected, mode, user_prompt, extra_notes,
+                                "openai", cfg["openai_key"], cfg["openai_model"], cfg["openai_base_url"],
+                            )
+                        elif used_provider == "gemini":
+                            result = run_workbench_llm(
+                                selected, mode, user_prompt, extra_notes,
+                                "gemini", cfg["gemini_key"], cfg["gemini_model"],
+                            )
+                        else:
+                            result = run_workbench_offline(selected, mode, user_prompt, extra_notes)
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                    except Exception as err:
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                        with get_conn(db_path) as conn:
+                            _record_audit(conn, f"workbench_{mode}", used_provider, used_model, len(selected), latency_ms, status="error", error_msg=str(err))
+                        self._send_json({"error": str(err)}, 400)
+                        return
+
+                    with get_conn(db_path) as conn:
+                        run_row = save_workbench_run(
+                            conn, mode, user_prompt, extra_notes,
+                            [int(i["id"]) for i in selected],
+                            used_provider, used_model, result,
+                        )
+                        _record_audit(conn, f"workbench_{mode}", used_provider, used_model, len(selected), latency_ms, status="ok")
+
+                    self._send_json({"run": run_row, "notice": notice, "latency_ms": latency_ms}, 201)
+                    return
+
+                if path == "/api/workbench/save-roadmap":
+                    run_id = _parse_idea_id(str(body.get("run_id", "")))
+                    with get_conn(db_path) as conn:
+                        row = conn.execute("SELECT * FROM workbench_runs WHERE id = ?", (run_id,)).fetchone()
+                        if not row:
+                            self._send_json({"error": "Workbench run not found"}, 404)
+                            return
+                        result = json.loads(row["result_json"] or "{}")
+                        phases_in = result.get("synthesized_phases") or []
+                        phases_out = []
+                        for idx, ph in enumerate(phases_in, start=1):
+                            steps = [
+                                {"id": f"wb{run_id}p{idx}s{s_idx}", "text": str(st).strip(), "done": False}
+                                for s_idx, st in enumerate(ph.get("steps") or [], start=1)
+                                if str(st).strip()
+                            ]
+                            titles_note = ", ".join(ph.get("idea_titles") or [])
+                            phases_out.append(
+                                {
+                                    "phase_num": idx,
+                                    "title": ph.get("title") or f"Phase {idx}",
+                                    "duration": ph.get("duration") or "1–2 weeks",
+                                    "goal": ph.get("goal") or (f"Covers: {titles_note}" if titles_note else ""),
+                                    "deliverable": f"Shipped milestone ({titles_note})" if titles_note else "Milestone complete",
+                                    "steps": steps or [{"id": f"wb{run_id}p{idx}s1", "text": ph.get("goal") or "Complete phase deliverable", "done": False}],
+                                }
+                            )
+                        title = str(body.get("title") or result.get("headline") or "Synthesized Multi-Idea Roadmap").strip()[:140]
+                        norm = normalize_idea_dict(
+                            {
+                                "title": title,
+                                "original_text": row["prompt"] or f"Synthesized from workbench run #{run_id}",
+                                "summary": result.get("executive_summary") or "Combined execution plan across multiple Idea Atlas notes.",
+                                "category": "Career & Life Strategy",
+                                "item_type": "Research & Strategy",
+                                "difficulty_score": 5,
+                                "usefulness_score": 9,
+                                "industry_relevancy_score": 8,
+                                "roadmap": {
+                                    "first_15_min": result.get("recommended_next_15_min") or "Pick the Phase 1 quick win and start.",
+                                    "phases": phases_out,
+                                    "pitfalls": result.get("blind_spots") or [],
+                                    "definition_of_done": "Synthesized phases completed with concrete shipped artifacts.",
+                                },
+                            },
+                            source=row["provider"] or "offline",
+                        )
+                        norm["user_notes"] = str(result.get("answer_markdown") or "")[:3000]
+                        iid = insert_idea(conn, norm, source=norm["analysis_source"], status="next_up", pinned=1)
+                        created_row = conn.execute("SELECT * FROM ideas WHERE id = ?", (iid,)).fetchone()
+                        created_idea = serialize_idea(created_row, notes_count=0)
+                    self._send_json({"idea": created_idea}, 201)
+                    return
+
                 if path.startswith("/api/ideas/") and path.endswith("/reanalyze"):
                     parts = path.strip("/").split("/")
                     if len(parts) != 4 or parts[0] != "api" or parts[1] != "ideas" or parts[3] != "reanalyze":
@@ -780,7 +968,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         if not row:
                             self._send_json({"error": "Idea not found"}, 404)
                             return
-                        existing = serialize_idea(row)
+                        existing = serialize_idea(row, notes=get_notes_for_idea(conn, iid))
                         settings = _get_settings(conn, base_dir)
 
                     req_provider = str(body.get("provider", "auto"))
@@ -1062,6 +1250,26 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
         def do_DELETE(self) -> None:
             try:
                 path = unquote(urlparse(self.path).path)
+                if path.startswith("/api/notes/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 3 or parts[0] != "api" or parts[1] != "notes":
+                        self._send_json({"error": "Endpoint not found"}, 404)
+                        return
+                    nid = _parse_idea_id(parts[2])
+                    with get_conn(db_path) as conn:
+                        deleted = delete_idea_note(conn, nid)
+                    self._send_json({"deleted": bool(deleted)})
+                    return
+                if path.startswith("/api/workbench/runs/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) != 4 or parts[0] != "api" or parts[1] != "workbench" or parts[2] != "runs":
+                        self._send_json({"error": "Endpoint not found"}, 404)
+                        return
+                    rid = _parse_idea_id(parts[3])
+                    with get_conn(db_path) as conn:
+                        deleted = delete_workbench_run(conn, rid)
+                    self._send_json({"deleted": bool(deleted)})
+                    return
                 if path.startswith("/api/ideas/"):
                     parts = path.strip("/").split("/")
                     if len(parts) != 3 or parts[0] != "api" or parts[1] != "ideas":

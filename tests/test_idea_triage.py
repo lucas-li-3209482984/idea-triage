@@ -759,6 +759,145 @@ class TestIdeaAtlas(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_idea_notes_log_and_workbench_end_to_end(self) -> None:
+        from analyzer import _build_user_prompt
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / "test_wb.db"
+            init_db(db, seed_demo=True)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                boot = json.loads(urllib.request.urlopen(f"{url}/api/bootstrap").read().decode())
+                idea1 = boot["ideas"][0]
+                idea2 = boot["ideas"][1]
+                iid1, iid2 = idea1["id"], idea2["id"]
+
+                # Add typed notes to idea 1
+                req_n1 = urllib.request.Request(
+                    f"{url}/api/ideas/{iid1}/notes",
+                    data=json.dumps({"note_type": "research", "content": "Found clean open-source RSS parser library."}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                n1_res = json.loads(urllib.request.urlopen(req_n1).read().decode())
+                self.assertEqual(n1_res["notes_count"], 1)
+                note_id = n1_res["note"]["id"]
+                self.assertEqual(n1_res["note"]["note_type"], "research")
+
+                # Verify _build_user_prompt includes attached notes
+                prompt_text = _build_user_prompt(
+                    idea1["original_text"],
+                    existing_idea={**idea1, "notes": n1_res["notes"]},
+                )
+                self.assertIn("Found clean open-source RSS parser library.", prompt_text)
+                self.assertIn("[RESEARCH", prompt_text)
+
+                # Verify Markdown & JSON exports include note log
+                md = urllib.request.urlopen(f"{url}/api/export.md").read().decode()
+                self.assertIn("**Note Log:**", md)
+                self.assertIn("Found clean open-source RSS parser library.", md)
+                exp = json.loads(urllib.request.urlopen(f"{url}/api/export.json").read().decode())
+                matched = next(x for x in exp["ideas"] if x["id"] == iid1)
+                self.assertEqual(len(matched["notes"]), 1)
+
+                # Offline workbench compare + synthesize_roadmap
+                wb_req = urllib.request.Request(
+                    f"{url}/api/workbench/run",
+                    data=json.dumps(
+                        {
+                            "mode": "synthesize_roadmap",
+                            "idea_ids": [iid1, iid2],
+                            "prompt": "Which should I finish first this weekend?",
+                            "extra_notes": "I only have 4 hours Saturday morning.",
+                            "provider": "offline",
+                        }
+                    ).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                wb_res = json.loads(urllib.request.urlopen(wb_req).read().decode())
+                run_id = wb_res["run"]["id"]
+                self.assertEqual(wb_res["run"]["mode"], "synthesize_roadmap")
+                self.assertEqual(wb_res["run"]["provider"], "offline")
+                self.assertGreaterEqual(len(wb_res["run"]["result"]["comparison_rows"]), 2)
+                self.assertGreaterEqual(len(wb_res["run"]["result"]["synthesized_phases"]), 1)
+
+                # Convert synthesized roadmap to a real Atlas card
+                save_req = urllib.request.Request(
+                    f"{url}/api/workbench/save-roadmap",
+                    data=json.dumps({"run_id": run_id, "title": "Combined Weekend Roadmap"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                saved = json.loads(urllib.request.urlopen(save_req).read().decode())
+                self.assertEqual(saved["idea"]["title"], "Combined Weekend Roadmap")
+                self.assertEqual(saved["idea"]["status"], "next_up")
+                self.assertTrue(saved["idea"]["pinned"])
+
+                # Mocked OpenAI workbench call proves DB isn't locked & structured JSON persists
+                def _mock_wb_llm(ideas, mode, prompt, extra, provider, api_key, model, base_url=""):
+                    with get_conn(db) as c_chk:
+                        c_chk.execute("UPDATE settings SET value = value WHERE key = 'theme'")
+                    self.assertEqual(len(ideas[0]["notes"]), 1)
+                    return {
+                        "mode": mode,
+                        "headline": "Mocked GPT Verdict",
+                        "executive_summary": "Build the RSS digest first.",
+                        "winner_now": ideas[0]["title"],
+                        "winner_long_term": ideas[1]["title"],
+                        "comparison_rows": [],
+                        "verdicts": [{"idea_id": ideas[0]["id"], "title": ideas[0]["title"], "stance": "Build Now", "reason": "Fast win."}],
+                        "blind_spots": ["Only 4 hours budgeted"],
+                        "synergies": ["Shared Python & JSON skills"],
+                        "synthesized_phases": [],
+                        "answer_markdown": "Start Saturday morning with feed fetching.",
+                        "recommended_next_15_min": "Create feeds.txt",
+                    }
+
+                save_env_local(base, {"OPENAI_API_KEY": "sk-test-wb-123456789"})
+                with mock.patch("server.run_workbench_llm", side_effect=_mock_wb_llm):
+                    ai_wb_req = urllib.request.Request(
+                        f"{url}/api/workbench/run",
+                        data=json.dumps({"mode": "evaluate", "idea_ids": [iid1, iid2], "provider": "openai"}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    ai_wb_res = json.loads(urllib.request.urlopen(ai_wb_req).read().decode())
+                self.assertEqual(ai_wb_res["run"]["result"]["headline"], "Mocked GPT Verdict")
+                self.assertEqual(ai_wb_res["run"]["result"]["verdicts"][0]["stance"], "Build Now")
+
+                # Verify history list + delete note & run cleanly
+                runs_res = json.loads(urllib.request.urlopen(f"{url}/api/workbench/runs").read().decode())
+                self.assertEqual(len(runs_res["runs"]), 2)
+
+                del_n = urllib.request.Request(f"{url}/api/notes/{note_id}", method="DELETE")
+                self.assertTrue(json.loads(urllib.request.urlopen(del_n).read().decode())["deleted"])
+
+                del_r = urllib.request.Request(f"{url}/api/workbench/runs/{run_id}", method="DELETE")
+                self.assertTrue(json.loads(urllib.request.urlopen(del_r).read().decode())["deleted"])
+
+                # Bad inputs return clean 400
+                bad_wb = urllib.request.Request(
+                    f"{url}/api/workbench/run",
+                    data=json.dumps({"mode": "invalid_mode", "idea_ids": [iid1]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_wb)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

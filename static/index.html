@@ -3,7 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#5e6ad2" />
   <title>Idea Atlas &amp; Roadmap Forge</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -42,6 +45,7 @@
 
       <div class="sidebar-bottom">
         <div class="engine-pill" id="sidebarEngineStatus">Checking engine…</div>
+        <button class="ghost-btn full" id="openCmdPaletteBtn" type="button">Quick Jump <span class="kbd-hint">Ctrl+K</span></button>
         <button class="ghost-btn full" id="reopenGuideBtn" type="button">How to Use (3 Steps)</button>
         <button class="ghost-btn full" id="themeToggleBtn" type="button">Switch Light / Dark</button>
       </div>
@@ -95,6 +99,17 @@
       </div>
       <div class="bp-body" id="createIdeaBody"></div>
       <div class="bp-foot" id="createIdeaFoot"></div>
+    </div>
+  </div>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div class="backdrop hidden" id="cmdPaletteModal">
+    <div class="cmd-palette" role="dialog" aria-modal="true" aria-label="Quick command palette">
+      <div class="cmd-input-wrap">
+        <input class="cmd-input" id="cmdPaletteInput" type="text" placeholder="Jump to an idea, view, or action…" autocomplete="off" />
+        <span class="kbd-hint">Esc</span>
+      </div>
+      <div class="cmd-list" id="cmdPaletteList"></div>
     </div>
   </div>
 

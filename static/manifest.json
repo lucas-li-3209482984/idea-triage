@@ -1,0 +1,17 @@
+{
+  "name": "Idea Atlas & Roadmap Forge",
+  "short_name": "Idea Atlas",
+  "description": "Local-first brain dump triage, multi-idea LLM comparison workbench, and project roadmap builder.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#010102",
+  "theme_color": "#5e6ad2",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -61,6 +62,46 @@ VALID_STATUSES = ("inbox", "next_up", "in_progress", "parked", "done")
 
 class BadRequestError(ValueError):
     """Raised on malformed JSON bodies or invalid path parameters (returns HTTP 400)."""
+
+
+def _create_sqlite_backup(db_path: Path, prefix: str = "ideas", keep: int = 12) -> dict[str, Any]:
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = backup_dir / f"{prefix}-{ts}.db"
+    src_conn = sqlite3.connect(str(db_path))
+    dst_conn = sqlite3.connect(str(dest))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    snaps = sorted(backup_dir.glob(f"{prefix}-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in snaps[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return {
+        "filename": dest.name,
+        "size_kb": round(dest.stat().st_size / 1024, 1),
+        "created_at": datetime.fromtimestamp(dest.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _list_sqlite_backups(db_path: Path, prefix: str = "ideas") -> list[dict[str, Any]]:
+    backup_dir = db_path.parent / "backups"
+    if not backup_dir.is_dir():
+        return []
+    snaps = sorted(backup_dir.glob(f"{prefix}-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [
+        {
+            "filename": p.name,
+            "size_kb": round(p.stat().st_size / 1024, 1),
+            "created_at": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        for p in snaps
+    ]
 
 
 def _parse_idea_id(raw: str) -> int:
@@ -527,6 +568,10 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
                         self._send_json(_get_settings(conn, base_dir))
                         return
 
+                    if path == "/api/backups":
+                        self._send_json({"backups": _list_sqlite_backups(db_path, "ideas")})
+                        return
+
                     if path == "/api/audit":
                         rows = [dict(r) for r in conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT 30").fetchall()]
                         self._send_json({"audit": rows})
@@ -569,6 +614,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH, base_dir: Path = BASE_DIR):
             try:
                 path = unquote(urlparse(self.path).path)
                 body = self._read_json()
+
+                if path == "/api/backup":
+                    info = _create_sqlite_backup(db_path, "ideas", keep=12)
+                    self._send_json({"backup": info, "backups": _list_sqlite_backups(db_path, "ideas")}, 201)
+                    return
 
                 if path == "/api/analyze/stream":
                     raw_text = str(body.get("raw_text", "")).strip()

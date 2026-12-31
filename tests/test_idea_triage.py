@@ -898,6 +898,37 @@ class TestIdeaAtlas(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v4_backups_and_pwa_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            db = base / "v4_ideas.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db, base))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{port}"
+                listed = json.loads(urllib.request.urlopen(f"{url}/api/backups").read().decode())
+                self.assertEqual(listed["backups"], [])
+
+                req = urllib.request.Request(f"{url}/api/backup", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                created = json.loads(urllib.request.urlopen(req).read().decode())
+                self.assertTrue(created["backup"]["filename"].startswith("ideas-"))
+                self.assertGreater(created["backup"]["size_kb"], 0)
+                self.assertEqual(len(created["backups"]), 1)
+
+                manifest = json.loads(urllib.request.urlopen(f"{url}/manifest.json").read().decode())
+                self.assertEqual(manifest["short_name"], "Idea Atlas")
+                sw = urllib.request.urlopen(f"{url}/sw.js").read().decode()
+                self.assertIn("iat-shell", sw)
+                icon = urllib.request.urlopen(f"{url}/icon.svg").read().decode()
+                self.assertIn("<svg", icon)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

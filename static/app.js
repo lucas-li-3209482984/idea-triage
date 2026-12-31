@@ -1841,10 +1841,23 @@
     document.getElementById("bpFoot").innerHTML = `
       <div class="btn-row">
         <button class="danger-btn" id="bpDeleteBtn">Delete Idea</button>
+        <button class="ghost-btn" id="bpCopySetupBtn" type="button" title="Copy README + PROJECT-BRIEF + ADR starter templates">Copy Setup Pack</button>
         <button class="ghost-btn" id="bpSendToLabBtn" type="button">Compare in Eval Lab →</button>
       </div>
       <button class="primary-btn" id="bpDoneCloseBtn">Close Blueprint</button>
     `;
+
+    const copySetupBtn = document.getElementById("bpCopySetupBtn");
+    if (copySetupBtn) {
+      copySetupBtn.onclick = async () => {
+        try {
+          await copyTextToClipboard(buildProjectSetupPack(idea, state.ideaNotesCache[idea.id] || []));
+          toast("Project Setup Pack copied (README + Brief + ADR)!");
+        } catch {
+          toast("Could not copy Setup Pack");
+        }
+      };
+    }
 
     // Lazy-load timestamped note log for this idea
     if (!state.ideaNotesCache[idea.id]) {
@@ -2739,7 +2752,9 @@
           <div class="btn-row">
             <a class="primary-btn" href="/api/export.md" download="idea-atlas-roadmaps.md" style="text-decoration:none;">Download Roadmap Book (.md)</a>
             <a class="ghost-btn" href="/api/export.json" download="idea-atlas-backup.json" style="text-decoration:none;">Download JSON Backup</a>
+            <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
           </div>
+          <div class="sub" id="dbBackupsInfo">Checking local snapshots…</div>
           <div style="border-top:1px solid var(--border);padding-top:10px;" class="stack">
             <div class="row-between">
               <strong style="font-size:13px;">Import JSON Backup</strong>
@@ -2938,6 +2953,171 @@
         renderSettings();
       }
     };
+
+    const snapInfoEl = document.getElementById("dbBackupsInfo");
+    const refreshSnaps = async () => {
+      try {
+        const res = await api("/api/backups");
+        const list = res.backups || [];
+        if (snapInfoEl) {
+          snapInfoEl.textContent = list.length
+            ? `${list.length} local snapshot(s) in data/backups/ · Latest: ${list[0].filename} (${list[0].size_kb} KB)`
+            : "No local SQLite snapshots yet — click Save SQLite Snapshot anytime.";
+        }
+      } catch {
+        if (snapInfoEl) snapInfoEl.textContent = "";
+      }
+    };
+    refreshSnaps();
+    const snapBtn = document.getElementById("createDbSnapshotBtn");
+    if (snapBtn) {
+      snapBtn.onclick = async () => {
+        snapBtn.disabled = true;
+        try {
+          const res = await api("/api/backup", { method: "POST", body: "{}" });
+          toast(`Snapshot saved: ${res.backup.filename} (${res.backup.size_kb} KB)`);
+          await refreshSnaps();
+        } catch (err) {
+          toast(err.message || "Snapshot failed");
+        } finally {
+          snapBtn.disabled = false;
+        }
+      };
+    }
+  }
+
+  /* ==================== PROJECT SETUP PACK GENERATOR ==================== */
+  function buildProjectSetupPack(idea, noteLog = []) {
+    const rm = idea.roadmap || {};
+    const skills = (idea.skills || []).map((s) => `- ${s.name}${s.detail ? ` (${s.detail})` : ""} [${s.level}]`).join("\n") || "- TBD";
+    const stack = (rm.recommended_stack || []).map((x) => `- ${x}`).join("\n") || "- TBD";
+    const phases = (rm.phases || []).map((ph) =>
+      `### Phase ${ph.phase_num}: ${ph.title} (${ph.duration})\nGoal: ${ph.goal || "TBD"}\nDeliverable: ${ph.deliverable || "Working slice"}\n` +
+      (ph.steps || []).map((s) => `- [${s.done ? "x" : " "}] ${s.text}`).join("\n")
+    ).join("\n\n");
+    const pitfalls = (rm.pitfalls || []).map((p) => `- ${p}`).join("\n") || "- None captured yet";
+    const notesBlock = [
+      idea.user_notes ? `Summary Note:\n${idea.user_notes}` : "",
+      ...(noteLog || []).map((n) => `- [${String(n.note_type || "note").toUpperCase()} | ${n.created_at}] ${n.content}`),
+    ].filter(Boolean).join("\n") || "None yet";
+
+    return [
+      `# ${idea.title} — Starter Setup Pack`,
+      "",
+      "## 1. PROJECT-BRIEF.md",
+      "```text",
+      `Name: ${idea.title}`,
+      `Category: ${idea.category}`,
+      `Type: ${idea.item_type} | Difficulty: ${idea.difficulty_score}/10 (${idea.entry_level}, ${idea.est_time})`,
+      `Status: ${idea.status} | Personal Value: ${idea.usefulness_score}/10 | Industry: ${idea.industry_relevancy_score}/10`,
+      "",
+      `User & Problem: ${idea.summary}`,
+      `First 15-Minute Spike: ${rm.first_15_min || ""}`,
+      `Definition of Done: ${rm.definition_of_done || "Working end-to-end thin slice."}`,
+      "```",
+      "",
+      "## 2. Skills & Recommended Stack",
+      skills,
+      "",
+      stack,
+      "",
+      "## 3. Execution Phases",
+      phases,
+      "",
+      "## 4. Known Risks & Pitfalls",
+      pitfalls,
+      "",
+      "## 5. ADR-001 (Starter Decision Record Template)",
+      "```text",
+      `# ADR-001: Initial Architecture for ${idea.title}`,
+      "Status: proposed",
+      "Context: Keep v1 as the smallest complete vertical slice with explicit state & error handling.",
+      "Decision: [Choose simplest stack / boundary]",
+      "Alternatives considered: [List 1-2 heavier alternatives skipped]",
+      "Consequences & tradeoffs: [What becomes simpler vs what waits for v2]",
+      "Review trigger: After completing Phase 1 prototype.",
+      "```",
+      "",
+      "## 6. Attached Notes & Evidence",
+      notesBlock,
+    ].join("\n");
+  }
+
+  /* ==================== COMMAND PALETTE (Ctrl+K) ==================== */
+  let cmdActiveIndex = 0;
+  let cmdFilteredItems = [];
+
+  function getCommandItems(query) {
+    const q = String(query || "").trim().toLowerCase();
+    const actions = [
+      { kind: "View", title: "Idea Explorer", sub: "Browse, filter & manage roadmaps", run: () => switchView("explore") },
+      { kind: "View", title: "Brain Dump Inbox", sub: "Paste raw notes to split, score & map", run: () => switchView("dump") },
+      { kind: "View", title: "Compare & Eval Lab", sub: "Multi-idea LLM comparison, critique & roadmap synthesis", run: () => switchView("workbench") },
+      { kind: "View", title: "Skill Leverage Map", sub: "See highest-compounding shared skills", run: () => switchView("skills") },
+      { kind: "View", title: "AI API & Export", sub: "Keys, JSON/MD export, SQLite snapshots", run: () => switchView("settings") },
+      { kind: "Action", title: "Create New Idea", sub: "Open structured entry modal", run: () => openCreateIdeaModal() },
+      { kind: "Action", title: "Weekly Review (2 min)", sub: "Clear stale inbox & low-ROI parked ideas", run: () => openWeeklyReviewModal() },
+      { kind: "Action", title: "Save SQLite Snapshot Backup", sub: "WAL-safe local backup in data/backups/", run: async () => {
+        try {
+          const res = await api("/api/backup", { method: "POST", body: "{}" });
+          toast(`Snapshot saved: ${res.backup.filename}`);
+        } catch (err) { toast(err.message); }
+      }},
+      { kind: "Action", title: "Toggle Light / Dark Theme", sub: "Switch workspace appearance", run: () => document.getElementById("themeToggleBtn").click() },
+    ];
+    const ideaItems = state.ideas.map((i) => ({
+      kind: "Idea",
+      title: i.title,
+      sub: `${i.category} · Diff ${i.difficulty_score} · Val ${i.usefulness_score} · ${STATUS_LABELS[i.status] || i.status}`,
+      run: () => openRoadmapModal(i.id),
+    }));
+    const all = [...actions, ...ideaItems];
+    if (!q) return all.slice(0, 14);
+    return all.filter((it) =>
+      it.title.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q) || it.kind.toLowerCase().includes(q)
+    ).slice(0, 16);
+  }
+
+  function renderCmdPaletteList() {
+    const listEl = document.getElementById("cmdPaletteList");
+    if (!listEl) return;
+    if (!cmdFilteredItems.length) {
+      listEl.innerHTML = `<div class="sub" style="padding:18px;text-align:center;">No matching views, actions, or ideas.</div>`;
+      return;
+    }
+    listEl.innerHTML = cmdFilteredItems.map((it, idx) => `
+      <button type="button" class="cmd-item ${idx === cmdActiveIndex ? "active" : ""}" data-cmd-idx="${idx}">
+        <span class="badge">${esc(it.kind)}</span>
+        <div style="min-width:0;flex:1;">
+          <div class="cmd-item-title">${esc(it.title)}</div>
+          <div class="sub cmd-item-sub">${esc(it.sub)}</div>
+        </div>
+      </button>
+    `).join("");
+    listEl.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const picked = cmdFilteredItems[Number(btn.dataset.cmdIdx)];
+        closeCmdPalette();
+        if (picked) picked.run();
+      };
+    });
+  }
+
+  function openCmdPalette() {
+    const m = document.getElementById("cmdPaletteModal");
+    const inp = document.getElementById("cmdPaletteInput");
+    if (!m || !inp) return;
+    inp.value = "";
+    cmdActiveIndex = 0;
+    cmdFilteredItems = getCommandItems("");
+    renderCmdPaletteList();
+    m.classList.remove("hidden");
+    setTimeout(() => inp.focus(), 10);
+  }
+
+  function closeCmdPalette() {
+    const m = document.getElementById("cmdPaletteModal");
+    if (m) m.classList.add("hidden");
   }
 
   /* ==================== COMPARE & EVAL LAB (MULTI-IDEA LLM WORKBENCH) ==================== */
@@ -3389,8 +3569,43 @@
     document.getElementById("roadmapModal").onclick = (e) => { if (e.target.id === "roadmapModal") closeRoadmapModal(); };
     document.getElementById("createCloseBtn").onclick = closeCreateIdeaModal;
     document.getElementById("createIdeaModal").onclick = (e) => { if (e.target.id === "createIdeaModal") closeCreateIdeaModal(); };
+    document.getElementById("openCmdPaletteBtn").onclick = openCmdPalette;
+    const cmdM = document.getElementById("cmdPaletteModal");
+    const cmdInp = document.getElementById("cmdPaletteInput");
+    if (cmdM && cmdInp) {
+      cmdM.onclick = (e) => { if (e.target.id === "cmdPaletteModal") closeCmdPalette(); };
+      cmdInp.oninput = (e) => {
+        cmdActiveIndex = 0;
+        cmdFilteredItems = getCommandItems(e.target.value);
+        renderCmdPaletteList();
+      };
+      cmdInp.onkeydown = (e) => {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          cmdActiveIndex = Math.min(cmdActiveIndex + 1, Math.max(0, cmdFilteredItems.length - 1));
+          renderCmdPaletteList();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          cmdActiveIndex = Math.max(cmdActiveIndex - 1, 0);
+          renderCmdPaletteList();
+        } else if (e.key === "Enter" && cmdFilteredItems[cmdActiveIndex]) {
+          e.preventDefault();
+          const picked = cmdFilteredItems[cmdActiveIndex];
+          closeCmdPalette();
+          picked.run();
+        }
+      };
+    }
     document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        const m = document.getElementById("cmdPaletteModal");
+        if (m && !m.classList.contains("hidden")) closeCmdPalette();
+        else openCmdPalette();
+        return;
+      }
       if (e.key === "Escape") {
+        closeCmdPalette();
         closeRoadmapModal();
         closeCreateIdeaModal();
         closeMobileSidebar();
@@ -3404,6 +3619,9 @@
 
   async function init() {
     wireGlobal();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
     await loadBootstrap();
     renderView();
   }
